@@ -11,7 +11,7 @@ const TOKEN_OUTPUT: &[u8] = include_bytes!("../tests/fixtures/token-only.onnx");
 const PAST_KEY_VALUES: &[u8] = include_bytes!("../tests/fixtures/past-key-values.onnx");
 
 fn backend(graph: &[u8], padding_side: PaddingSide, pool: Pool) -> OrtBackend {
-    let session = Session::builder()
+    let session = Session::builder(ort_environment().unwrap())
         .unwrap()
         .with_intra_threads(1)
         .unwrap()
