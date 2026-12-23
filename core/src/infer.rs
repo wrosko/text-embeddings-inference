@@ -3,7 +3,7 @@ use crate::tokenization::{EncodingInput, RawEncoding, Tokenization};
 use crate::TextEmbeddingsError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use text_embeddings_backend::{Backend, BackendError, Embedding, ModelType};
+use text_embeddings_backend::{Backend, BackendError, Embedding, MediaBatch, MediaItem, ModelType};
 use tokenizers::TruncationDirection;
 use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::instrument;
@@ -481,6 +481,92 @@ impl Infer {
         histogram.record(response.metadata.inference.as_secs_f64());
 
         Ok(response)
+    }
+
+    /// Whether the loaded backend can embed non-text input.
+    ///
+    /// Reads the flag cached at startup by the backend wrapper, the same way the `embed_all` path
+    /// reads `supports_token_embeddings`.
+    #[instrument(skip(self))]
+    pub fn supports_media(&self) -> bool {
+        self.backend.supports_media
+    }
+
+    /// Embed one non-text payload and return its pooled vector.
+    ///
+    /// Deliberately *not* routed through [`Queue`]: the queue carries `Vec<u32>` token ids and
+    /// cannot represent `pixel_values` or `input_features`, so a media request goes straight to
+    /// the backend wrapper. Nothing about serialization is lost by that — `BackendThread` owns the
+    /// single blocking task and runs text and media commands off the same channel, so a media
+    /// request still cannot execute concurrently with a text batch — but media requests are
+    /// neither batched with each other nor charged against the queue's running token total. They
+    /// are charged against `--max-batch-tokens` on the request path instead, before any byte is
+    /// decoded, and are still bounded by `--max-concurrent-requests` through `permit`.
+    #[instrument(skip(self, item, _permit))]
+    pub async fn embed_media(
+        &self,
+        item: MediaItem,
+        normalize: bool,
+        _permit: OwnedSemaphorePermit,
+    ) -> Result<PooledEmbeddingsInferResponse, TextEmbeddingsError> {
+        let start_time = Instant::now();
+
+        if self.is_classifier() {
+            metrics::counter!("te_request_failure", "err" => "model_type").increment(1);
+            let message = "Model is not an embedding model".to_string();
+            tracing::error!("{message}");
+            return Err(TextEmbeddingsError::Backend(BackendError::Inference(
+                message,
+            )));
+        }
+        if !self.backend.supports_media {
+            metrics::counter!("te_request_failure", "err" => "unsupported").increment(1);
+            let message = "The model does not support media input".to_string();
+            tracing::error!("{message}");
+            return Err(TextEmbeddingsError::Backend(BackendError::Unsupported(
+                message,
+            )));
+        }
+
+        metrics::counter!("te_embed_count").increment(1);
+
+        let batch = MediaBatch::from_items(vec![item]);
+        let prompt_tokens = batch.token_budget;
+
+        let (mut embeddings, inference) = self.backend.embed_media(batch).await.map_err(|err| {
+            metrics::counter!("te_request_failure", "err" => "inference").increment(1);
+            tracing::error!("{err}");
+            err
+        })?;
+
+        let Some(Embedding::Pooled(mut results)) = embeddings.remove(&0) else {
+            metrics::counter!("te_request_failure", "err" => "inference").increment(1);
+            let message = "The backend did not return a pooled media embedding".to_string();
+            tracing::error!("{message}");
+            return Err(BackendError::Inference(message).into());
+        };
+
+        if normalize {
+            normalize_embedding(&mut results);
+        }
+
+        let total_time = start_time.elapsed();
+
+        metrics::counter!("te_embed_success").increment(1);
+        metrics::histogram!("te_embed_duration").record(total_time.as_secs_f64());
+        metrics::histogram!("te_embed_inference_duration").record(inference.as_secs_f64());
+
+        Ok(PooledEmbeddingsInferResponse {
+            results,
+            metadata: InferMetadata {
+                prompt_tokens,
+                // No tokenizer ran and no queue was entered: both are structurally zero here, not
+                // unmeasured.
+                tokenization: Duration::ZERO,
+                queue: Duration::ZERO,
+                inference,
+            },
+        })
     }
 
     #[instrument(skip(self))]

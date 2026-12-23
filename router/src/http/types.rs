@@ -3,6 +3,11 @@ use serde::de::{SeqAccess, Visitor};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::fmt::Formatter;
+use text_embeddings_backend::MediaDeclaration;
+#[cfg(test)]
+use text_embeddings_backend::{
+    media_token_budget, MediaBudgetError, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES,
+};
 use text_embeddings_core::tokenization::EncodingInput;
 use utoipa::openapi::{RefOr, Schema};
 use utoipa::ToSchema;
@@ -616,6 +621,186 @@ pub(crate) struct VertexResponse {
     pub predictions: Vec<VertexPrediction>,
 }
 
+// ---------------------------------------------------------------------------------------------
+// Media seam
+//
+// Non-text input. Deliberately a *separate* request shape rather than a new variant of the
+// untagged `InputType`: `InputType` deserializes `String | Vec<u32>` untagged, and a media variant
+// there would either be ambiguous with a plain string or force every text request through a tagged
+// representation.
+// ---------------------------------------------------------------------------------------------
+
+/// Where the bytes of a media payload come from.
+///
+/// Both variants are decodable locally and carry their own declared size, so the budget can be
+/// computed — and an oversized payload refused — without reading, decoding or fetching anything.
+/// There is deliberately no `http(s)://` variant: fetching one would make the server an
+/// HTTP client against a client-supplied URL, and the size the budget trusted would then be a
+/// number the client promised rather than one the request contains.
+#[derive(Deserialize, ToSchema, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum MediaSource {
+    /// Base64-encoded bytes inlined in the request body.
+    Bytes { b64: String },
+    /// A `data:<mime>;base64,<payload>` URL.
+    DataUrl { url: String },
+}
+
+/// Why a source could not be turned into bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MediaSourceError {
+    NotBase64DataUrl,
+    Base64(String),
+}
+
+impl std::fmt::Display for MediaSourceError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MediaSourceError::NotBase64DataUrl => {
+                write!(f, "`data_url` must be a `data:<mime>;base64,<payload>` URL")
+            }
+            MediaSourceError::Base64(e) => write!(f, "invalid base64 payload: {e}"),
+        }
+    }
+}
+
+impl MediaSource {
+    /// Size this payload declares, without decoding it.
+    ///
+    /// This is the *encoded* length, which over-estimates the decoded size by about a third.
+    /// Over-estimating is the safe direction for an admission check.
+    pub(crate) fn declared_bytes(&self) -> usize {
+        match self {
+            MediaSource::Bytes { b64 } => b64.len(),
+            MediaSource::DataUrl { url } => url.len(),
+        }
+    }
+
+    /// MIME type carried by the source itself, if any.
+    ///
+    /// Only a data URL has one. Advisory either way: the backend sniffs the bytes.
+    pub(crate) fn mime_type(&self) -> Option<&str> {
+        match self {
+            MediaSource::Bytes { .. } => None,
+            MediaSource::DataUrl { url } => url
+                .strip_prefix("data:")
+                .and_then(|rest| rest.split_once(';'))
+                .map(|(mime, _)| mime)
+                .filter(|mime| !mime.is_empty()),
+        }
+    }
+
+    /// Decode to raw bytes.
+    ///
+    /// Called only *after* the budget has been granted — see the ordering rule in
+    /// `text_embeddings_backend::media`.
+    pub(crate) fn decode(&self) -> Result<Vec<u8>, MediaSourceError> {
+        use base64::Engine;
+
+        let b64 = match self {
+            MediaSource::Bytes { b64 } => b64.as_str(),
+            MediaSource::DataUrl { url } => url
+                .strip_prefix("data:")
+                .and_then(|rest| rest.split_once(";base64,"))
+                .map(|(_, payload)| payload)
+                .ok_or(MediaSourceError::NotBase64DataUrl)?,
+        };
+
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| MediaSourceError::Base64(e.to_string()))
+    }
+}
+
+/// One non-text input.
+#[derive(Deserialize, ToSchema, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum MediaInput {
+    /// An image. Costs a flat `IMAGE_PATCH_TOKENS + MEDIA_WRAPPER_TOKENS` tokens whatever its
+    /// resolution — the processor resizes to a fixed square — which is why the budget needs no
+    /// decode and is exact rather than a bound.
+    Image {
+        source: MediaSource,
+        #[schema(default = "null", example = "image/png", nullable = true)]
+        mime_type: Option<String>,
+    },
+    /// An audio clip. Its token count follows from the *declared* duration; the backend
+    /// recomputes it from the decoded waveform and refuses a clip longer than was admitted.
+    Audio {
+        source: MediaSource,
+        #[schema(example = "2000")]
+        duration_ms: u64,
+        #[schema(default = "null", example = "audio/wav", nullable = true)]
+        mime_type: Option<String>,
+    },
+}
+
+impl MediaInput {
+    pub(crate) fn source(&self) -> &MediaSource {
+        match self {
+            MediaInput::Image { source, .. } | MediaInput::Audio { source, .. } => source,
+        }
+    }
+
+    pub(crate) fn mime_type(&self) -> &str {
+        let declared = match self {
+            MediaInput::Image { mime_type, .. } | MediaInput::Audio { mime_type, .. } => mime_type,
+        };
+        declared
+            .as_deref()
+            .or_else(|| self.source().mime_type())
+            .unwrap_or("application/octet-stream")
+    }
+
+    /// The byte-free description this input is admitted (or refused) on.
+    ///
+    /// This is the ordering rule made mechanical: a handler can only reach `media_token_budget`
+    /// through a `MediaDeclaration`, and a `MediaDeclaration` cannot carry bytes.
+    pub(crate) fn declaration(&self) -> MediaDeclaration {
+        let declared_bytes = self.source().declared_bytes();
+        match self {
+            MediaInput::Image { .. } => MediaDeclaration::image(declared_bytes),
+            MediaInput::Audio { duration_ms, .. } => {
+                MediaDeclaration::audio(*duration_ms, declared_bytes)
+            }
+        }
+    }
+}
+
+/// Batch of non-text inputs. Mirrors `Input` for text.
+///
+/// `Batch` is accepted so a multi-item request gets a clear "one item per request" refusal from
+/// the budget function rather than a deserialization error about the wrong JSON shape.
+#[derive(Deserialize, ToSchema, Debug)]
+#[serde(untagged)]
+pub(crate) enum MediaInputs {
+    Single(MediaInput),
+    Batch(Vec<MediaInput>),
+}
+
+impl MediaInputs {
+    pub(crate) fn into_vec(self) -> Vec<MediaInput> {
+        match self {
+            MediaInputs::Single(input) => vec![input],
+            MediaInputs::Batch(inputs) => inputs,
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema, Debug)]
+pub(crate) struct EmbedMediaRequest {
+    pub inputs: MediaInputs,
+
+    #[serde(default = "default_normalize")]
+    #[schema(default = "true", example = "true")]
+    pub normalize: bool,
+}
+
+/// Same envelope as `/embed`: one vector per input.
+#[derive(Serialize, ToSchema)]
+#[schema(example = json!([[0.0, 1.0, 2.0]]))]
+pub(crate) struct EmbedMediaResponse(pub Vec<Vec<f32>>);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,5 +821,126 @@ mod tests {
             assert!(truncate.is_object(), "{name}: {schema}");
             assert!(truncate.get("default").is_none(), "{name}: {truncate}");
         }
+    }
+
+    /// Both media sources parse, and each yields a byte-free declaration whose declared size is
+    /// available without decoding anything.
+    #[test]
+    fn media_sources_parse_and_declare_their_size() {
+        let req: EmbedMediaRequest = serde_json::from_value(json!({
+            "inputs": [
+                {"type": "image", "source": {"kind": "bytes", "b64": "iVBORw0KGgo="}},
+                {"type": "image", "source": {
+                    "kind": "data_url", "url": "data:image/png;base64,iVBORw0KGgo="
+                }},
+                {"type": "audio", "duration_ms": 2000, "mime_type": "audio/wav", "source": {
+                    "kind": "bytes", "b64": "UklGRg=="
+                }},
+            ]
+        }))
+        .expect("request parses");
+
+        assert!(req.normalize, "`normalize` defaults to true like /embed");
+
+        let inputs = req.inputs.into_vec();
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(inputs[0].source().declared_bytes(), "iVBORw0KGgo=".len());
+        assert_eq!(inputs[0].mime_type(), "application/octet-stream");
+        // A data URL carries its own MIME type when the request does not declare one.
+        assert_eq!(inputs[1].mime_type(), "image/png");
+        assert_eq!(inputs[2].mime_type(), "audio/wav");
+
+        let declarations: Vec<MediaDeclaration> = inputs.iter().map(|i| i.declaration()).collect();
+        // One image is 256 patch tokens plus the 5-token frame.
+        assert_eq!(declarations[0].kind.sequence_tokens(), 261);
+        // 2.00 s at 16 kHz is 199 mel frames -> 50 audio tokens -> 55 ids.
+        assert_eq!(declarations[2].kind.sequence_tokens(), 55);
+    }
+
+    #[test]
+    fn a_single_media_input_needs_no_array() {
+        let req: EmbedMediaRequest = serde_json::from_value(json!({
+            "inputs": {"type": "image", "source": {"kind": "bytes", "b64": "iVBORw0KGgo="}},
+            "normalize": false
+        }))
+        .expect("request parses");
+        assert!(!req.normalize);
+        assert_eq!(req.inputs.into_vec().len(), 1);
+    }
+
+    /// Exactly one item is admitted; two are refused, because `pixel_values` is indexed by image
+    /// while `input_ids` is indexed by sequence.
+    #[test]
+    fn one_item_is_admitted_and_two_are_refused() {
+        let one = [MediaDeclaration::image(4_096)];
+        assert_eq!(
+            media_token_budget(&one, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            Ok(261)
+        );
+        let two = [
+            MediaDeclaration::image(4_096),
+            MediaDeclaration::image(4_096),
+        ];
+        assert!(matches!(
+            media_token_budget(&two, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            Err(MediaBudgetError::TooManyItems { got: 2, limit: 1 })
+        ));
+    }
+
+    /// The gate that matters: a 100 MB upload is refused from the declaration alone, with no
+    /// base64 decode anywhere in the path.
+    #[test]
+    fn an_oversized_declared_payload_is_refused_without_decoding() {
+        let declarations = [MediaDeclaration::image(100 * 1024 * 1024)];
+        assert!(matches!(
+            media_token_budget(&declarations, 16_384, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            Err(MediaBudgetError::PayloadTooLarge { index: 0, .. })
+        ));
+    }
+
+    /// A clip too long for `--max-batch-tokens` is refused on its declared duration, again with
+    /// nothing decoded. 10 minutes needs 15005 tokens.
+    #[test]
+    fn a_long_clip_is_refused_on_its_declared_duration() {
+        let declarations = [MediaDeclaration::audio(600_000, 1_024)];
+        assert!(matches!(
+            media_token_budget(&declarations, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            Err(MediaBudgetError::OverBudget {
+                needed: 15_005,
+                max_batch_tokens: 2_048
+            })
+        ));
+    }
+
+    #[test]
+    fn both_sources_decode_to_the_same_bytes() {
+        let inline = MediaSource::Bytes {
+            b64: "aGVsbG8=".to_string(),
+        };
+        let data_url = MediaSource::DataUrl {
+            url: "data:image/png;base64,aGVsbG8=".to_string(),
+        };
+        assert_eq!(inline.decode().expect("decodes"), b"hello");
+        assert_eq!(data_url.decode().expect("decodes"), b"hello");
+    }
+
+    #[test]
+    fn a_malformed_source_is_a_decode_error() {
+        assert_eq!(
+            MediaSource::Bytes {
+                b64: "not base64!!".to_string()
+            }
+            .decode()
+            .expect_err("refuses"),
+            MediaSourceError::Base64("Invalid symbol 32, offset 3.".to_string())
+        );
+        assert_eq!(
+            MediaSource::DataUrl {
+                url: "https://example.com/cat.png".to_string()
+            }
+            .decode()
+            .expect_err("refuses"),
+            MediaSourceError::NotBase64DataUrl
+        );
     }
 }
