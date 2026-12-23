@@ -5,6 +5,13 @@ use serde::Deserialize;
 use std::fmt;
 use thiserror::Error;
 
+mod media;
+pub use media::{
+    exact_soft_tokens, media_soft_token_budget, unsupported_media, MediaBatch, MediaBudgetError,
+    MediaDeclaration, MediaItem, MediaKind, AUDIO_MEL_FRAME_MS, AUDIO_MS_PER_TOKEN,
+    AUDIO_SSCP_CONV_LAYERS, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES, VISION_MAX_SOFT_TOKENS_PER_IMAGE,
+};
+
 #[derive(Debug)]
 pub struct Batch {
     pub input_ids: Vec<u32>,
@@ -46,7 +53,32 @@ pub trait Backend {
         true
     }
 
+    /// Whether this backend can embed non-text input. Mirrors `supports_token_embeddings`: it is
+    /// queried once at startup and cached by the `text-embeddings-backend` wrapper, so the router
+    /// can reject media requests without a round trip to the backend thread.
+    ///
+    /// Defaults to `false`: a backend only answers `true` once it actually has an encoder.
+    fn supports_media(&self) -> bool {
+        false
+    }
+
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError>;
+
+    /// Embed a batch of non-text payloads.
+    ///
+    /// The default implementation refuses, so no existing backend needs to change. A backend that
+    /// overrides this must also override [`Backend::supports_media`].
+    ///
+    /// The `batch` arrives admitted against an *upper bound* (see [`media_soft_token_budget`])
+    /// and still encoded: decoding the bytes is this method's job, deliberately after admission
+    /// control rather than before it. An implementation must derive the **exact** soft-token
+    /// counts while decoding and splice on those, not on the bounds the batch carries.
+    fn embed_media(&self, batch: MediaBatch) -> Result<Embeddings, BackendError> {
+        let _ = batch;
+        Err(BackendError::Unsupported(
+            "this backend does not support media inputs".to_string(),
+        ))
+    }
 
     fn predict(&self, batch: Batch) -> Result<Predictions, BackendError>;
 }
@@ -116,4 +148,6 @@ pub enum BackendError {
     Unhealthy,
     #[error("Weights not found: {0}")]
     WeightsNotFound(String),
+    #[error("Unsupported: {0}")]
+    Unsupported(String),
 }

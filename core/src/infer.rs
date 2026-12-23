@@ -483,6 +483,15 @@ impl Infer {
         Ok(response)
     }
 
+    /// Whether the loaded backend can embed non-text input.
+    ///
+    /// Reads the flag cached at startup by the backend wrapper, the same way the `embed_all` path
+    /// reads `supports_token_embeddings`.
+    #[instrument(skip(self))]
+    pub fn supports_media(&self) -> bool {
+        self.backend.supports_media
+    }
+
     #[instrument(skip(self))]
     pub fn is_classifier(&self) -> bool {
         matches!(self.backend.model_type, ModelType::Classifier)

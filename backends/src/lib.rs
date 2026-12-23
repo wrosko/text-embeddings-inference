@@ -11,10 +11,12 @@ use rand::Rng;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{instrument, Span};
 
-use text_embeddings_backend_core::{Backend as CoreBackend, Predictions};
 pub use text_embeddings_backend_core::{
-    BackendError, Batch, Embedding, Embeddings, ModelType, OtlpProtocol, Pool,
+    exact_soft_tokens, media_soft_token_budget, BackendError, Batch, Embedding, Embeddings,
+    MediaBatch, MediaBudgetError, MediaDeclaration, MediaItem, MediaKind, ModelType, OtlpProtocol,
+    Pool, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES, VISION_MAX_SOFT_TOKENS_PER_IMAGE,
 };
+use text_embeddings_backend_core::{Backend as CoreBackend, Predictions};
 
 mod dtype;
 pub use crate::dtype::DType;
@@ -85,6 +87,9 @@ pub struct Backend {
     pub padded_model: bool,
     pub max_batch_size: Option<usize>,
     pub supports_token_embeddings: bool,
+    /// Whether the backend can embed non-text input. Cached at startup exactly like
+    /// `supports_token_embeddings`, so the request path can refuse media without a round trip.
+    pub supports_media: bool,
     pub model_type: ModelType,
 }
 
@@ -118,6 +123,7 @@ impl Backend {
         let padded_model = backend.is_padded();
         let max_batch_size = backend.max_batch_size();
         let supports_token_embeddings = backend.supports_token_embeddings();
+        let supports_media = backend.supports_media();
 
         let (health_sender, health_receiver) = watch::channel(false);
         let _backend_thread =
@@ -130,6 +136,7 @@ impl Backend {
             padded_model,
             max_batch_size,
             supports_token_embeddings,
+            supports_media,
             model_type,
         })
     }
@@ -432,6 +439,27 @@ impl Backend {
         )
     }
 
+    /// Embed a batch of non-text payloads.
+    ///
+    /// Mirrors `embed`, down to the channel round trip. Callers must check `supports_media`
+    /// first: a backend without an encoder answers `BackendError::Unsupported` from the default
+    /// trait implementation, which is a wasted hop.
+    #[instrument(skip_all)]
+    pub async fn embed_media(
+        &self,
+        batch: MediaBatch,
+    ) -> Result<(Embeddings, Duration), BackendError> {
+        let (sender, receiver) = oneshot::channel();
+
+        self.backend_sender
+            .send(BackendCommand::EmbedMedia(batch, Span::current(), sender))
+            .await
+            .expect("No backend receiver. This is a bug.");
+        receiver.await.expect(
+            "Backend blocking task dropped the sender without send a response. This is a bug.",
+        )
+    }
+
     #[instrument(skip_all)]
     pub async fn predict(&self, batch: Batch) -> Result<(Predictions, Duration), BackendError> {
         let (sender, receiver) = oneshot::channel();
@@ -640,6 +668,13 @@ impl BackendThread {
                             (e, start.elapsed())
                         }));
                     }
+                    BackendCommand::EmbedMedia(batch, span, sender) => {
+                        let _span = span.entered();
+                        let _ = sender.send(backend.embed_media(batch).map(|e| {
+                            healthy = true;
+                            (e, start.elapsed())
+                        }));
+                    }
                     BackendCommand::Predict(batch, span, sender) => {
                         let _span = span.entered();
                         let _ = sender.send(backend.predict(batch).map(|e| {
@@ -665,6 +700,11 @@ enum BackendCommand {
     Health(Span, oneshot::Sender<Result<(), BackendError>>),
     Embed(
         Batch,
+        Span,
+        oneshot::Sender<Result<(Embeddings, Duration), BackendError>>,
+    ),
+    EmbedMedia(
+        MediaBatch,
         Span,
         oneshot::Sender<Result<(Embeddings, Duration), BackendError>>,
     ),
@@ -1069,6 +1109,7 @@ mod tests {
         let (backend_sender, backend_receiver) = mpsc::channel(8);
         let (health_sender, health_receiver) = watch::channel(true);
         let supports_token_embeddings = backend.supports_token_embeddings();
+        let supports_media = backend.supports_media();
         Backend {
             backend_sender,
             health_receiver,
@@ -1080,6 +1121,7 @@ mod tests {
             padded_model: false,
             max_batch_size: None,
             supports_token_embeddings,
+            supports_media,
             model_type: ModelType::Embedding(Pool::Cls),
         }
     }

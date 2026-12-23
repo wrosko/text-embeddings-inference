@@ -3,6 +3,11 @@ use serde::de::{SeqAccess, Visitor};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::fmt::Formatter;
+use text_embeddings_backend::MediaDeclaration;
+#[cfg(test)]
+use text_embeddings_backend::{
+    media_soft_token_budget, MediaBudgetError, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES,
+};
 use text_embeddings_core::tokenization::EncodingInput;
 use utoipa::openapi::{RefOr, Schema};
 use utoipa::ToSchema;
@@ -616,6 +621,135 @@ pub(crate) struct VertexResponse {
     pub predictions: Vec<VertexPrediction>,
 }
 
+// ---------------------------------------------------------------------------------------------
+// Media seam (prototype)
+//
+// Non-text input. Deliberately a *separate* request shape rather than a new variant of the
+// untagged `InputType`: `InputType` deserializes `String | Vec<u32>` untagged, and a media variant
+// there would either be ambiguous with a plain string or force every text request through a tagged
+// representation.
+// ---------------------------------------------------------------------------------------------
+
+/// Where the bytes of a media payload come from.
+///
+/// Every variant carries enough information to compute the soft-token budget *and* to check the
+/// declared payload size without reading or fetching anything.
+#[derive(Deserialize, ToSchema, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum MediaSource {
+    /// Base64-encoded bytes inlined in the request body.
+    Bytes { b64: String },
+    /// A `data:<mime>;base64,<payload>` URL.
+    DataUrl { url: String },
+    /// An `http(s)://` URL the server would fetch.
+    ///
+    /// `size_bytes` is what the client declares the payload to be. The server budgets on it first
+    /// and is then expected to enforce it against the response's `Content-Length`, so a lying
+    /// client still cannot get an oversized payload decoded.
+    Url {
+        /// Unread until a fetch exists. Same `#[allow(dead_code)]` precedent as
+        /// `OpenAICompatRequest::model`.
+        #[allow(dead_code)]
+        url: String,
+        size_bytes: usize,
+    },
+}
+
+impl MediaSource {
+    /// Size this payload declares, without decoding or fetching it.
+    ///
+    /// For inline base64 this is the *encoded* length, which over-estimates the decoded size by
+    /// about a third. Over-estimating is the safe direction for an admission check.
+    pub(crate) fn declared_bytes(&self) -> usize {
+        match self {
+            MediaSource::Bytes { b64 } => b64.len(),
+            MediaSource::DataUrl { url } => url.len(),
+            MediaSource::Url { size_bytes, .. } => *size_bytes,
+        }
+    }
+}
+
+/// One non-text input.
+#[derive(Deserialize, ToSchema, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum MediaInput {
+    /// An image. Costs a flat 280 soft tokens whatever its resolution, which is exactly why the
+    /// budget needs no decode.
+    Image {
+        source: MediaSource,
+        #[schema(default = "null", example = "image/png", nullable = true)]
+        mime_type: Option<String>,
+    },
+    /// An audio clip. Costs `ceil(duration_ms / 40)` soft tokens, from the *declared* duration.
+    Audio {
+        source: MediaSource,
+        #[schema(example = "10000")]
+        duration_ms: u64,
+        #[schema(default = "null", example = "audio/wav", nullable = true)]
+        mime_type: Option<String>,
+    },
+}
+
+impl MediaInput {
+    pub(crate) fn source(&self) -> &MediaSource {
+        match self {
+            MediaInput::Image { source, .. } | MediaInput::Audio { source, .. } => source,
+        }
+    }
+
+    pub(crate) fn mime_type(&self) -> &str {
+        let declared = match self {
+            MediaInput::Image { mime_type, .. } | MediaInput::Audio { mime_type, .. } => mime_type,
+        };
+        declared.as_deref().unwrap_or("application/octet-stream")
+    }
+
+    /// The byte-free description this input is admitted (or refused) on.
+    ///
+    /// This is the ordering rule made mechanical: a handler can only reach
+    /// `media_soft_token_budget` through a `MediaDeclaration`, and a `MediaDeclaration` cannot
+    /// carry bytes.
+    pub(crate) fn declaration(&self) -> MediaDeclaration {
+        let declared_bytes = self.source().declared_bytes();
+        match self {
+            MediaInput::Image { .. } => MediaDeclaration::image(declared_bytes),
+            MediaInput::Audio { duration_ms, .. } => {
+                MediaDeclaration::audio(*duration_ms, declared_bytes)
+            }
+        }
+    }
+}
+
+/// Batch of non-text inputs. Mirrors `Input` for text.
+#[derive(Deserialize, ToSchema, Debug)]
+#[serde(untagged)]
+pub(crate) enum MediaInputs {
+    Single(MediaInput),
+    Batch(Vec<MediaInput>),
+}
+
+impl MediaInputs {
+    pub(crate) fn into_vec(self) -> Vec<MediaInput> {
+        match self {
+            MediaInputs::Single(input) => vec![input],
+            MediaInputs::Batch(inputs) => inputs,
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema, Debug)]
+pub(crate) struct EmbedMediaRequest {
+    pub inputs: MediaInputs,
+
+    #[serde(default = "default_normalize")]
+    #[schema(default = "true", example = "true")]
+    pub normalize: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+#[schema(example = json!([[0.0, 1.0, 2.0]]))]
+pub(crate) struct EmbedMediaResponse(pub Vec<Vec<f32>>);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,5 +770,75 @@ mod tests {
             assert!(truncate.is_object(), "{name}: {schema}");
             assert!(truncate.get("default").is_none(), "{name}: {truncate}");
         }
+    }
+
+    /// All three media sources parse, and each yields a byte-free declaration whose declared size
+    /// is available without decoding or fetching anything.
+    #[test]
+    fn media_sources_parse_and_declare_their_size() {
+        let req: EmbedMediaRequest = serde_json::from_value(json!({
+            "inputs": [
+                {"type": "image", "source": {"kind": "bytes", "b64": "iVBORw0KGgo="}},
+                {"type": "image", "source": {
+                    "kind": "data_url", "url": "data:image/png;base64,iVBORw0KGgo="
+                }},
+                {"type": "audio", "duration_ms": 2000, "mime_type": "audio/wav", "source": {
+                    "kind": "url", "url": "https://example.com/clip.wav", "size_bytes": 64000
+                }},
+            ]
+        }))
+        .expect("request parses");
+
+        assert!(req.normalize, "`normalize` defaults to true like /embed");
+
+        let inputs = req.inputs.into_vec();
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(inputs[0].source().declared_bytes(), "iVBORw0KGgo=".len());
+        assert_eq!(inputs[0].mime_type(), "application/octet-stream");
+        assert_eq!(inputs[2].mime_type(), "audio/wav");
+        assert_eq!(inputs[2].source().declared_bytes(), 64_000);
+
+        let declarations: Vec<MediaDeclaration> = inputs.iter().map(|i| i.declaration()).collect();
+        // 280 (image bound) + 280 + 50 (2.0 s of audio)
+        assert_eq!(
+            media_soft_token_budget(&declarations, 16_384, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            Ok(610)
+        );
+    }
+
+    #[test]
+    fn a_single_media_input_needs_no_array() {
+        let req: EmbedMediaRequest = serde_json::from_value(json!({
+            "inputs": {"type": "image", "source": {"kind": "bytes", "b64": "iVBORw0KGgo="}},
+            "normalize": false
+        }))
+        .expect("request parses");
+        assert!(!req.normalize);
+        assert_eq!(req.inputs.into_vec().len(), 1);
+    }
+
+    /// The gate that matters: a 100 MB upload is refused from the declaration alone. No base64
+    /// payload is present in the request at all, so nothing could have been decoded.
+    #[test]
+    fn an_oversized_declared_payload_is_refused_without_any_bytes() {
+        let req: EmbedMediaRequest = serde_json::from_value(json!({
+            "inputs": {"type": "image", "source": {
+                "kind": "url",
+                "url": "https://example.com/huge.png",
+                "size_bytes": 100 * 1024 * 1024
+            }}
+        }))
+        .expect("request parses");
+
+        let declarations: Vec<MediaDeclaration> = req
+            .inputs
+            .into_vec()
+            .iter()
+            .map(|i| i.declaration())
+            .collect();
+        assert!(matches!(
+            media_soft_token_budget(&declarations, 16_384, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            Err(MediaBudgetError::PayloadTooLarge { index: 0, .. })
+        ));
     }
 }
