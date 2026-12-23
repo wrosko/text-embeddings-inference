@@ -113,13 +113,13 @@ pub use flash_qwen3::FlashQwen3Model;
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum AttentionType {
+pub(crate) enum AttentionType {
     FullAttention,
     SlidingAttention,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-struct RopeParametersByAttention {
+pub(crate) struct RopeParametersByAttention {
     full_attention: Option<RopeParameters>,
     sliding_attention: Option<RopeParameters>,
 }
