@@ -7,11 +7,12 @@ use thiserror::Error;
 
 mod media;
 pub use media::{
-    audio_frames_for_samples, audio_tokens_for_frames, media_token_budget, sscp_conv_out_len,
-    unsupported_media, MediaBatch, MediaBudgetError, MediaDeclaration, MediaItem, MediaKind,
+    aspect_ratio_preserving_size, audio_frames_for_samples, audio_tokens_for_frames,
+    media_token_budget, soft_tokens_for_grid, sscp_conv_out_len, unsupported_media, MediaBatch,
+    MediaBudgetError, MediaDeclaration, MediaGeometry, MediaGeometryError, MediaItem, MediaKind,
     AUDIO_FRAME_LENGTH, AUDIO_HOP_LENGTH, AUDIO_SAMPLING_RATE, AUDIO_SSCP_CONV_LAYERS,
     DEFAULT_MAX_MEDIA_PAYLOAD_BYTES, IMAGE_PATCH_TOKENS, IMAGE_SIZE, MAX_MEDIA_ITEMS_PER_REQUEST,
-    MEDIA_WRAPPER_TOKENS, PATCH_SIZE,
+    MEDIA_WRAPPER_TOKENS, PATCH_SIZE, WRAPPER_TOKENS_PLAIN, WRAPPER_TOKENS_WITH_EMBED,
 };
 
 #[derive(Debug)]
@@ -55,13 +56,25 @@ pub trait Backend {
         true
     }
 
-    /// Whether this backend can embed non-text input. Mirrors `supports_token_embeddings`: it is
-    /// queried once at startup and cached by the `text-embeddings-backend` wrapper, so the router
-    /// can reject media requests without a round trip to the backend thread.
+    /// How this backend's processor turns a declared payload into placeholder tokens, or `None`
+    /// when it has no media encoder at all.
     ///
-    /// Defaults to `false`: a backend only answers `true` once it actually has an encoder.
+    /// Mirrors `supports_token_embeddings`: queried once at startup and cached by the
+    /// `text-embeddings-backend` wrapper, so the router can both reject a media request and budget
+    /// an accepted one without a round trip to the backend thread. It has to come from the backend
+    /// because the rule is per-model — see [`MediaGeometry`].
+    ///
+    /// Defaults to `None`: a backend only answers with a geometry once it actually has an encoder.
+    fn media_geometry(&self) -> Option<MediaGeometry> {
+        None
+    }
+
+    /// Whether this backend can embed non-text input.
+    ///
+    /// Derived from [`Backend::media_geometry`] so the two can never disagree; not meant to be
+    /// overridden.
     fn supports_media(&self) -> bool {
-        false
+        self.media_geometry().is_some()
     }
 
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError>;
@@ -69,13 +82,13 @@ pub trait Backend {
     /// Embed a batch of non-text payloads.
     ///
     /// The default implementation refuses, so no existing backend needs to change. A backend that
-    /// overrides this must also override [`Backend::supports_media`].
+    /// overrides this must also override [`Backend::media_geometry`].
     ///
     /// The `batch` arrives admitted (see [`media_token_budget`]) and still encoded: decoding the
     /// bytes is this method's job, deliberately after admission control rather than before it.
-    /// The admitted counts are exact for images; for audio they are exact in the *declared*
-    /// duration, so an implementation must recompute the count from the decoded waveform and
-    /// refuse a payload longer than [`MediaItem::admitted_tokens`].
+    /// The admitted counts are exact in what the client *declared*, so an implementation must
+    /// recompute the count from the decoded payload and refuse anything that wants more than
+    /// [`MediaItem::admitted_tokens`].
     fn embed_media(&self, batch: MediaBatch) -> Result<Embeddings, BackendError> {
         let _ = batch;
         Err(BackendError::Unsupported(

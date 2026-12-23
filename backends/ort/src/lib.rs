@@ -11,13 +11,15 @@ use ort::logging::LogLevel;
 use ort::session::{builder::GraphOptimizationLevel, Session, SessionInputValue};
 use serde::Deserialize;
 
+use ort::value::ValueType;
 use text_embeddings_backend_core::{
-    unsupported_media, Backend, BackendError, Batch, Embedding, Embeddings, MediaBatch, MediaKind,
-    ModelType, Pool, Predictions, IMAGE_PATCH_TOKENS, MAX_MEDIA_ITEMS_PER_REQUEST,
+    unsupported_media, Backend, BackendError, Batch, Embedding, Embeddings, MediaBatch,
+    MediaGeometry, MediaKind, ModelType, Pool, Predictions, IMAGE_PATCH_TOKENS,
+    MAX_MEDIA_ITEMS_PER_REQUEST,
 };
 
-mod media;
-use crate::media::MediaTokens;
+pub mod media;
+use crate::media::{gemma2_image, MediaTokens};
 
 #[cfg(test)]
 mod tests;
@@ -141,11 +143,123 @@ fn require_inputs(session: &Session, label: &str, required: &[&str]) -> Result<(
         if !present.contains(name) {
             return Err(BackendError::Start(format!(
                 "the {label} graph does not take `{name}`; it takes {present:?}. This does not \
-                 look like an OmniDeBERTa {label} export."
+                 look like the {label} export this backend knows how to feed."
             )));
         }
     }
     Ok(())
+}
+
+/// The nested `text_config` EmbeddingGemma 2 puts its token ids under.
+///
+/// OmniDeBERTa is flat, so each of these is also read from the top level and the two are merged by
+/// the `resolved_*` accessors below.
+/// A rank-2 `*_features` input the text graph declares, i.e. a modality whose encoded features
+/// are handed to it as a graph input rather than computed inside it.
+///
+/// Discovered from the graph, never from a list of names: a rank-2 `f32` input called
+/// `<something>_features` is exactly the chained hand-off, and the rank is what separates it from
+/// a raw front-end input like `input_features`, which is rank 3 `[clips, frames, mel_bins]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FeatureInput {
+    /// The graph's own name for it, used verbatim when feeding.
+    name: String,
+    /// The feature width, from the declared shape's last dimension. 512 for EmbeddingGemma 2.
+    dim: usize,
+}
+
+/// Collect the text graph's rank-2 `*_features` inputs.
+///
+/// An empty result means the text graph computes its own media features (or has none), which is
+/// the self-contained layout. A non-empty result means the export is **chained**: the text graph
+/// cannot run at all — not even for a plain text request — without a tensor for each of these,
+/// which is why they are discovered here rather than inside the media path.
+fn feature_inputs(session: &Session, label: &str) -> Result<Vec<FeatureInput>, BackendError> {
+    let mut found = Vec::new();
+    for input in session.inputs() {
+        let name = input.name();
+        if !name.ends_with("_features") {
+            continue;
+        }
+        let ValueType::Tensor { ty, shape, .. } = input.dtype() else {
+            continue;
+        };
+        if shape.len() != 2 || *ty != ort::value::TensorElementType::Float32 {
+            continue;
+        }
+        let dim = *shape.last().expect("a rank-2 shape has a last dimension");
+        if dim <= 0 {
+            return Err(BackendError::Start(format!(
+                "the {label} graph declares `{name}` with a dynamic feature width ({dim}). This \
+                 backend has to build a zero-length tensor of the right width for every modality \
+                 the graph does not receive, and cannot do that without a static width."
+            )));
+        }
+        found.push(FeatureInput {
+            name: name.to_string(),
+            dim: dim as usize,
+        });
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+/// The single output name a chained encoder produces.
+fn sole_output_name(session: &Session, label: &str) -> Result<String, BackendError> {
+    let outputs: Vec<&str> = session.outputs().iter().map(|o| o.name()).collect();
+    match outputs.as_slice() {
+        [only] => Ok((*only).to_string()),
+        _ => Err(BackendError::Start(format!(
+            "the {label} encoder returns {outputs:?}; a chained encoder must return exactly one \
+             tensor, which is then fed to the text graph as an input of the same name."
+        ))),
+    }
+}
+
+/// Fail start-up unless the text graph actually takes the tensor this encoder produces.
+///
+/// This is the check that makes the chained hand-off graph-derived rather than name-derived: the
+/// encoder's declared output has to be one of the text graph's declared feature inputs, or the two
+/// files do not compose and nothing good can come of running them in sequence.
+fn require_feature_sink(
+    feature_inputs: &[FeatureInput],
+    output: &str,
+    label: &str,
+) -> Result<(), BackendError> {
+    if feature_inputs.iter().any(|f| f.name == output) {
+        return Ok(());
+    }
+    let names: Vec<&str> = feature_inputs.iter().map(|f| f.name.as_str()).collect();
+    Err(BackendError::Start(format!(
+        "the {label} encoder produces `{output}`, which the text graph does not take; it takes \
+         {names:?}. These two exports do not compose."
+    )))
+}
+
+/// A zero-row feature tensor, `[0, dim]`.
+///
+/// **This is load-bearing, not a formality.** `model.onnx` requires a tensor for *every* modality
+/// it declares, including the ones a given request does not use, and including on the plain-text
+/// path. Omitting one is a hard run failure; giving one the wrong width is worse, because the
+/// graph's gather over the placeholder positions can still succeed and return a confident,
+/// entirely wrong 768-d vector. The width therefore comes from the graph's own declared shape
+/// (see [`feature_inputs`]) rather than from a constant here.
+fn empty_features(dim: usize) -> ndarray::Array2<f32> {
+    ndarray::Array2::<f32>::zeros((0, dim))
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct TextConfig {
+    pub pad_token_id: Option<usize>,
+    pub eos_token_id: Option<usize>,
+    pub bos_token_id: Option<usize>,
+}
+
+/// The nested `vision_config` EmbeddingGemma 2 puts its patch geometry under.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct VisionConfig {
+    pub patch_size: Option<usize>,
+    pub pooling_kernel_size: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -154,22 +268,38 @@ pub struct Config {
     pub eos_token_id: Option<usize>,
     pub bos_token_id: Option<usize>,
 
-    // NOTE: the ids of the media placeholder tokens. Present on `omni_deberta`, absent on every
-    // text-only model, which is why they are all optional: `media::MediaTokens` cross-checks
-    // whichever of these are present against `tokenizer_config.json` + `tokenizer.json`, and only
-    // a model with a media graph ever needs them to resolve.
+    // NOTE: EmbeddingGemma 2 nests the three ids above under `text_config` and its patch geometry
+    // under `vision_config`. Both are absent on a flat config, and the `resolved_*` accessors
+    // prefer the top level so nothing about the existing models changes.
+    pub text_config: Option<TextConfig>,
+    pub vision_config: Option<VisionConfig>,
+
+    // NOTE: the ids of the media placeholder tokens. Present on `omni_deberta` and
+    // `embedding_gemma2`, absent on every text-only model, which is why they are all optional:
+    // `media::MediaTokens` cross-checks whichever of these are present against
+    // `tokenizer_config.json` + `tokenizer.json`, and only a model with a media graph ever needs
+    // them to resolve. Which *subset* is required depends on the layout — EmbeddingGemma 2 has no
+    // `embed_token` at all.
     pub embed_token_id: Option<usize>,
     pub boi_token_id: Option<usize>,
     pub eoi_token_id: Option<usize>,
     pub image_token_id: Option<usize>,
     pub boa_token_id: Option<usize>,
     pub eoa_token_id: Option<usize>,
+    // NOTE: `google/embeddinggemma-2` spells the end-of-audio id `eoa_token_index`, not
+    // `eoa_token_id`. Read both rather than renaming either, since OmniDeBERTa uses the `_id`
+    // spelling and a checkpoint could carry either.
+    pub eoa_token_index: Option<usize>,
     pub audio_token_id: Option<usize>,
 
-    // NOTE: the image geometry the processor resizes to. Used to verify that this checkpoint's
-    // patch count really is the one the request path budgets against.
+    // NOTE: the image geometry OmniDeBERTa's processor resizes to. Used to verify that this
+    // checkpoint's patch count really is the one the request path budgets against.
     pub image_size: Option<usize>,
     pub patch_size: Option<usize>,
+
+    // NOTE: EmbeddingGemma 2's soft-token cap. The pixel budget its aspect-ratio-preserving
+    // resize targets is derived from this, so it is what fixes the whole image token count.
+    pub vision_soft_tokens_per_image: Option<usize>,
 
     // NOTE: `bidirectional_pplx_qwen3` produces `pooler_output_int8` embeddings besides
     // `last_hidden_state` (+ pooling), which should be used until there's native support for a
@@ -191,6 +321,29 @@ pub struct Config {
 }
 
 impl Config {
+    /// `pad_token_id`, top level first then `text_config`.
+    pub fn resolved_pad_token_id(&self) -> Option<usize> {
+        self.pad_token_id
+            .or_else(|| self.text_config.as_ref().and_then(|c| c.pad_token_id))
+    }
+
+    /// `bos_token_id`, top level first then `text_config`.
+    pub fn resolved_bos_token_id(&self) -> Option<usize> {
+        self.bos_token_id
+            .or_else(|| self.text_config.as_ref().and_then(|c| c.bos_token_id))
+    }
+
+    /// `eos_token_id`, top level first then `text_config`.
+    pub fn resolved_eos_token_id(&self) -> Option<usize> {
+        self.eos_token_id
+            .or_else(|| self.text_config.as_ref().and_then(|c| c.eos_token_id))
+    }
+
+    /// The end-of-audio id under either spelling.
+    pub fn resolved_eoa_token_id(&self) -> Option<usize> {
+        self.eoa_token_id.or(self.eoa_token_index)
+    }
+
     /// Number of layers, key/value heads, and head size of the `past_key_values` inputs
     fn past_key_values_shape(&self) -> Result<(usize, usize, usize), BackendError> {
         let required = |value: Option<usize>, names: &str| {
@@ -247,19 +400,73 @@ struct ModelInputs {
     pub past_key_values: Option<Vec<(ndarray::Array4<f32>, ndarray::Array4<f32>)>>,
 }
 
+/// How a model directory's media graphs relate to its text graph.
+///
+/// Which one a directory is, is read off the **text graph's declared inputs** rather than off
+/// filenames or `config.json`'s `model_type`. See `OrtBackend::new` for why.
+enum MediaGraphs {
+    /// OmniDeBERTa. Each media graph is self-contained: it takes `input_ids` / `attention_mask` /
+    /// the raw media tensor and returns `sentence_embedding` by itself. The text session is not
+    /// involved.
+    SelfContained {
+        /// `onnx/vision_model.onnx`, when the directory ships one.
+        vision: Option<Mutex<Session>>,
+        /// `onnx/audio_model.onnx`, same discovery rule.
+        audio: Option<Mutex<Session>>,
+    },
+    /// EmbeddingGemma 2. Each media graph is an *encoder* whose output is an input to the text
+    /// graph, so a media request is two sequential `Session::run` calls:
+    ///
+    /// ```text
+    /// vision_encoder(pixel_values, pixel_position_ids) -> image_features [n_soft_tokens, 512]
+    /// model(input_ids, attention_mask, image_features, video_features, audio_features)
+    ///                                                -> sentence_embedding [1, 768]
+    /// ```
+    ///
+    /// The hand-off lives entirely here: nothing about the second session reaches the router,
+    /// which still sees one `embed_media` call returning one vector.
+    Chained {
+        /// `onnx/vision_encoder.onnx`, when the directory ships one, paired with the text graph
+        /// input its output feeds.
+        vision: Option<(Mutex<Session>, String)>,
+        /// `onnx/audio_encoder.onnx`, same.
+        audio: Option<(Mutex<Session>, String)>,
+        /// The image processor settings, taken from the same geometry the request path budgets
+        /// with so the two cannot drift.
+        image_config: gemma2_image::ImageConfig,
+    },
+}
+
+impl MediaGraphs {
+    fn has_any(&self) -> bool {
+        match self {
+            MediaGraphs::SelfContained { vision, audio } => vision.is_some() || audio.is_some(),
+            MediaGraphs::Chained { vision, audio, .. } => vision.is_some() || audio.is_some(),
+        }
+    }
+}
+
 pub struct OrtBackend {
     session: Mutex<Session>,
-    /// `onnx/vision_model.onnx`, when the model directory ships one.
+    /// The media graphs found next to the text graph, if any.
     ///
-    /// Discovered by probing, never by a flag: a repository either has a media graph next to its
-    /// text graph or it does not, and a model without one must behave exactly as it did before
+    /// Discovered by probing, never by a flag: a repository either has media graphs next to its
+    /// text graph or it does not, and a model without them must behave exactly as it did before
     /// this existed.
-    vision_session: Option<Mutex<Session>>,
-    /// `onnx/audio_model.onnx`, same discovery rule.
-    audio_session: Option<Mutex<Session>>,
+    media_graphs: Option<MediaGraphs>,
     /// Placeholder token ids, resolved from the model directory. `Some` iff at least one media
     /// session loaded.
     media_tokens: Option<MediaTokens>,
+    /// How this model's processor turns a declared payload into placeholder tokens. `Some` iff at
+    /// least one media session loaded; published to the request path so it budgets against the
+    /// right rule.
+    media_geometry: Option<MediaGeometry>,
+    /// The text graph's rank-2 `*_features` inputs, in name order.
+    ///
+    /// Fed on **every** call, text included: a chained export's text graph cannot run without
+    /// them. The media path overrides exactly one of them with real features and leaves the rest
+    /// zero-length.
+    feature_inputs: Vec<FeatureInput>,
     config: Config,
     tokenizer_config: TokenizerConfig,
 
@@ -373,67 +580,183 @@ impl OrtBackend {
             );
         }
 
-        // Media graphs, by probe rather than by flag.
+        // ---- Media graphs -------------------------------------------------------------------
         //
-        // `onnx/vision_model.onnx` and `onnx/audio_model.onnx` are the layout the OmniDeBERTa
-        // repositories use on the Hub. A model directory that has neither loads exactly as it did
-        // before media existed: no extra session, no extra VRAM, `supports_media() == false`.
-        let graph_dir = onnx_path.parent().unwrap_or(model_path);
-        let vision_path = graph_dir.join("vision_model.onnx");
-        let audio_path = graph_dir.join("audio_model.onnx");
+        // Two questions, answered in this order: *which layout is this*, and *what files does it
+        // have*.
+        //
+        // The layout is read from the TEXT graph's own declared inputs, because that is the thing
+        // this code actually has to feed. A graph that declares rank-2 `image_features` /
+        // `audio_features` inputs is a chained export: its encoders live in separate files and
+        // their outputs are handed back to it. A graph that declares none computes its media
+        // features internally, and its media graphs are self-contained.
+        //
+        // Filenames (`vision_encoder.onnx` vs `vision_model.onnx`) do agree with that split in
+        // both repositories, but they are repository convention: a renamed, re-exported or
+        // quantized file (`vision_encoder_fp16.onnx`) would change the name without changing the
+        // protocol, and `onnx/` holds several such variants for this model. `config.json`'s
+        // `model_type` is a better signal than the filename but still describes the *checkpoint*
+        // rather than the export, and an ONNX graph is perfectly capable of being exported in a
+        // shape its config does not imply. So: names are used only to FIND candidate files, and
+        // every candidate is then validated against the graph contract before it is accepted —
+        // its declared inputs must be the ones this backend knows how to build, and, for a chained
+        // encoder, its single output must be one of the text graph's feature inputs. A file that
+        // sits at the probed path but speaks a different protocol fails at start-up with a message
+        // naming both sides, rather than on the first request.
+        let feature_inputs = feature_inputs(&session, "text")?;
+        let chained = !feature_inputs.is_empty();
+        if chained {
+            tracing::info!(
+                "The text graph takes {} encoded-feature input(s) ({}), so this is a chained \
+                 export: media encoders run first and hand their output back to it",
+                feature_inputs.len(),
+                feature_inputs
+                    .iter()
+                    .map(|f| format!("{}[*, {}]", f.name, f.dim))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
 
-        let vision_session = if vision_path.exists() {
-            tracing::info!("Found a vision graph at {}", vision_path.display());
-            let session = commit_session(&vision_path, "vision")?;
-            require_inputs(&session, "vision", &["pixel_values"])?;
-            Some(session)
+        let graph_dir = onnx_path.parent().unwrap_or(model_path);
+
+        // The geometry has to be settled before the encoders load, because the image config a
+        // chained vision encoder is fed comes from it.
+        let media_geometry = if chained {
+            let vision = config.vision_config.clone().unwrap_or_default();
+            Some(MediaGeometry::EmbeddingGemma2 {
+                patch_size: vision.patch_size.unwrap_or(gemma2_image::PATCH_SIZE),
+                pooling_kernel_size: vision
+                    .pooling_kernel_size
+                    .unwrap_or(gemma2_image::POOLING_KERNEL_SIZE),
+                max_soft_tokens: config
+                    .vision_soft_tokens_per_image
+                    .unwrap_or(gemma2_image::MAX_SOFT_TOKENS),
+            })
         } else {
-            None
+            Some(MediaGeometry::OmniDeberta {
+                image_size: config.image_size.unwrap_or(media::image::IMAGE_SIZE),
+                patch_size: config.patch_size.unwrap_or(media::image::PATCH_SIZE),
+            })
         };
 
-        let audio_session = if audio_path.exists() {
-            tracing::info!("Found an audio graph at {}", audio_path.display());
-            let session = commit_session(&audio_path, "audio")?;
-            require_inputs(
-                &session,
-                "audio",
-                &["input_features", "input_features_mask"],
-            )?;
-            Some(session)
+        let media_graphs = if chained {
+            let vision_path = graph_dir.join("vision_encoder.onnx");
+            let audio_path = graph_dir.join("audio_encoder.onnx");
+
+            let vision = if vision_path.exists() {
+                tracing::info!("Found a vision encoder at {}", vision_path.display());
+                let encoder = commit_session(&vision_path, "vision")?;
+                require_inputs(&encoder, "vision", &["pixel_values", "pixel_position_ids"])?;
+                let output = sole_output_name(&encoder, "vision")?;
+                require_feature_sink(&feature_inputs, &output, "vision")?;
+                Some((Mutex::new(encoder), output))
+            } else {
+                None
+            };
+
+            let audio = if audio_path.exists() {
+                tracing::info!("Found an audio encoder at {}", audio_path.display());
+                let encoder = commit_session(&audio_path, "audio")?;
+                require_inputs(
+                    &encoder,
+                    "audio",
+                    &["input_features", "input_features_mask"],
+                )?;
+                let output = sole_output_name(&encoder, "audio")?;
+                require_feature_sink(&feature_inputs, &output, "audio")?;
+                Some((Mutex::new(encoder), output))
+            } else {
+                None
+            };
+
+            let (patch_size, pooling_kernel_size, max_soft_tokens) = match media_geometry {
+                Some(MediaGeometry::EmbeddingGemma2 {
+                    patch_size,
+                    pooling_kernel_size,
+                    max_soft_tokens,
+                }) => (patch_size, pooling_kernel_size, max_soft_tokens),
+                _ => unreachable!("a chained export resolves to the EmbeddingGemma2 geometry"),
+            };
+
+            MediaGraphs::Chained {
+                vision,
+                audio,
+                image_config: gemma2_image::ImageConfig::from_geometry(
+                    patch_size,
+                    pooling_kernel_size,
+                    max_soft_tokens,
+                ),
+            }
         } else {
-            None
+            let vision_path = graph_dir.join("vision_model.onnx");
+            let audio_path = graph_dir.join("audio_model.onnx");
+
+            let vision = if vision_path.exists() {
+                tracing::info!("Found a vision graph at {}", vision_path.display());
+                let graph = commit_session(&vision_path, "vision")?;
+                // A self-contained media graph takes the prompt itself, which is precisely what
+                // distinguishes it from a chained encoder.
+                require_inputs(&graph, "vision", &["input_ids", "pixel_values"])?;
+                Some(Mutex::new(graph))
+            } else {
+                None
+            };
+
+            let audio = if audio_path.exists() {
+                tracing::info!("Found an audio graph at {}", audio_path.display());
+                let graph = commit_session(&audio_path, "audio")?;
+                require_inputs(
+                    &graph,
+                    "audio",
+                    &["input_ids", "input_features", "input_features_mask"],
+                )?;
+                Some(Mutex::new(graph))
+            } else {
+                None
+            };
+
+            MediaGraphs::SelfContained { vision, audio }
         };
 
         // Resolve the placeholder token ids once, and only when they are actually needed: it
         // parses `tokenizer.json`, which is megabytes.
-        let media_tokens = if vision_session.is_some() || audio_session.is_some() {
-            // The request path charges an image `IMAGE_PATCH_TOKENS + MEDIA_WRAPPER_TOKENS`
-            // tokens. That is exact for the shipped 256/16 geometry and wrong for any other, so a
-            // checkpoint that disagrees refuses to serve media rather than splicing into a run of
-            // the wrong length.
-            if vision_session.is_some() {
-                let image_size = config.image_size.unwrap_or(media::image::IMAGE_SIZE);
-                let patch_size = config.patch_size.unwrap_or(media::image::PATCH_SIZE);
-                let patches = (image_size / patch_size) * (image_size / patch_size);
-                if patch_size == 0 || patches != IMAGE_PATCH_TOKENS {
+        let (media_graphs, media_tokens, media_geometry) = if media_graphs.has_any() {
+            let geometry = media_geometry.expect("a geometry is resolved for either layout");
+
+            if let MediaGraphs::SelfContained {
+                vision: Some(_), ..
+            } = &media_graphs
+            {
+                // The request path charges an OmniDeBERTa image `(image_size / patch_size)^2 + 5`
+                // tokens. That is exact for the shipped 256/16 geometry and wrong for any other, so
+                // a checkpoint that disagrees with the vendored preprocessor refuses to serve media
+                // rather than splicing into a run of the wrong length. (Under the chained layout
+                // there is nothing to check: the preprocessor reads the geometry the budget uses.)
+                let patches = geometry
+                    .image_placeholder_tokens(None, None)
+                    .map_err(|e| BackendError::Start(e.to_string()))?;
+                if patches != IMAGE_PATCH_TOKENS {
                     return Err(BackendError::Start(format!(
-                        "`config.json` declares image_size={image_size} / patch_size={patch_size}, \
-                         i.e. {patches} patch tokens, but this build admits media requests at \
-                         {IMAGE_PATCH_TOKENS}. Serving the vision graph would splice features into \
-                         a placeholder run of the wrong length."
+                        "`config.json` implies {patches} image patch tokens, but the vendored \
+                         preprocessor produces {IMAGE_PATCH_TOKENS}. Serving the vision graph \
+                         would splice features into a placeholder run of the wrong length."
                     )));
                 }
             }
-            Some(MediaTokens::resolve(model_path, &config)?)
+
+            let tokens = MediaTokens::resolve(model_path, &config, &geometry)?;
+            (Some(media_graphs), Some(tokens), Some(geometry))
         } else {
-            None
+            (None, None, None)
         };
 
         Ok(Self {
             session: Mutex::new(session),
-            vision_session: vision_session.map(Mutex::new),
-            audio_session: audio_session.map(Mutex::new),
+            media_graphs,
             media_tokens,
+            media_geometry,
+            feature_inputs,
             config,
             tokenizer_config,
             token_type_ids,
@@ -455,10 +778,10 @@ impl OrtBackend {
         let max_length = batch.max_length as usize;
         let elems = batch_size * max_length;
 
-        let pad_token_id = self
-            .config
-            .pad_token_id
-            .unwrap_or(self.config.eos_token_id.unwrap_or(0)) as i64;
+        let pad_token_id =
+            self.config
+                .resolved_pad_token_id()
+                .unwrap_or(self.config.resolved_eos_token_id().unwrap_or(0)) as i64;
 
         let (input_ids, attention_mask, token_type_ids, position_ids, input_lengths, masking) =
             if batch_size > 1 {
@@ -608,6 +931,233 @@ impl OrtBackend {
         ))
     }
 
+    /// OmniDeBERTa: one self-contained media graph produces the sentence embedding directly.
+    ///
+    /// Unchanged behaviour from before a second model was served.
+    fn embed_media_self_contained(
+        &self,
+        item: &text_embeddings_backend_core::MediaItem,
+        tokens: &MediaTokens,
+        vision: &Option<Mutex<Session>>,
+        audio: &Option<Mutex<Session>>,
+    ) -> Result<Vec<f32>, BackendError> {
+        match item.kind {
+            MediaKind::Image { .. } => {
+                let session = vision.as_ref().ok_or_else(|| {
+                    BackendError::Unsupported(
+                        "this model directory has no `vision_model.onnx`, so image input cannot be \
+                         embedded"
+                            .to_string(),
+                    )
+                })?;
+                let inputs = media::prepare_image(item, tokens)?;
+                let length = inputs.input_ids.len();
+
+                let input_ids =
+                    ndarray::Array2::from_shape_vec((1, length), inputs.input_ids).e()?;
+                let attention_mask =
+                    ndarray::Array2::from_shape_vec((1, length), inputs.attention_mask).e()?;
+                let pixel_values = ndarray::Array4::from_shape_vec(
+                    (1, 3, media::image::IMAGE_SIZE, media::image::IMAGE_SIZE),
+                    inputs.pixel_values,
+                )
+                .e()?;
+
+                let ort_inputs = ort::inputs![
+                    "input_ids" => ort::value::Tensor::from_array(input_ids).e()?,
+                    "attention_mask" => ort::value::Tensor::from_array(attention_mask).e()?,
+                    "pixel_values" => ort::value::Tensor::from_array(pixel_values).e()?,
+                ];
+
+                let mut session = session.lock().unwrap();
+                let outputs = session.run(ort_inputs).e()?;
+                sentence_embedding(&outputs)
+            }
+            MediaKind::Audio { .. } => {
+                let session = audio.as_ref().ok_or_else(|| {
+                    BackendError::Unsupported(
+                        "this model directory has no `audio_model.onnx`, so audio input cannot be \
+                         embedded"
+                            .to_string(),
+                    )
+                })?;
+                let inputs = media::prepare_audio(item, tokens)?;
+                let length = inputs.input_ids.len();
+                let n_frames = inputs.n_frames;
+
+                let input_ids =
+                    ndarray::Array2::from_shape_vec((1, length), inputs.input_ids).e()?;
+                let attention_mask =
+                    ndarray::Array2::from_shape_vec((1, length), inputs.attention_mask).e()?;
+                let features = ndarray::Array3::from_shape_vec(
+                    (1, n_frames, media::audio::FEATURE_SIZE),
+                    inputs.features,
+                )
+                .e()?;
+                let features_mask =
+                    ndarray::Array2::from_shape_vec((1, n_frames), inputs.features_mask).e()?;
+
+                let ort_inputs = ort::inputs![
+                    "input_ids" => ort::value::Tensor::from_array(input_ids).e()?,
+                    "attention_mask" => ort::value::Tensor::from_array(attention_mask).e()?,
+                    "input_features" => ort::value::Tensor::from_array(features).e()?,
+                    "input_features_mask" => ort::value::Tensor::from_array(features_mask).e()?,
+                ];
+
+                let mut session = session.lock().unwrap();
+                let outputs = session.run(ort_inputs).e()?;
+                sentence_embedding(&outputs)
+            }
+        }
+    }
+
+    /// EmbeddingGemma 2: run the modality's encoder, then feed its output to the text graph.
+    ///
+    /// Two sequential `Session::run` calls behind one `embed_media`. The locks are taken one at a
+    /// time and never nested — the encoder's output is copied out of its session before the text
+    /// session is locked — so the chain cannot deadlock against a concurrent text batch.
+    fn embed_media_chained(
+        &self,
+        item: &text_embeddings_backend_core::MediaItem,
+        tokens: &MediaTokens,
+        vision: &Option<(Mutex<Session>, String)>,
+        audio: &Option<(Mutex<Session>, String)>,
+        image_config: &gemma2_image::ImageConfig,
+    ) -> Result<Vec<f32>, BackendError> {
+        // Stage 1: the modality's encoder. Produces `(input_ids, attention_mask, feature rows)`.
+        let (input_ids, attention_mask, feature_name, features) = match item.kind {
+            MediaKind::Image { .. } => {
+                let (session, output_name) = vision.as_ref().ok_or_else(|| {
+                    BackendError::Unsupported(
+                        "this model directory has no `vision_encoder.onnx`, so image input cannot \
+                         be embedded"
+                            .to_string(),
+                    )
+                })?;
+                let inputs = media::prepare_gemma2_image(item, tokens, image_config)?;
+                let n_patches = inputs.n_patches;
+                let patch_dim = image_config.patch_dim();
+
+                let pixel_values =
+                    ndarray::Array3::from_shape_vec((1, n_patches, patch_dim), inputs.pixel_values)
+                        .e()?;
+                let position_ids =
+                    ndarray::Array3::from_shape_vec((1, n_patches, 2), inputs.position_ids).e()?;
+
+                let encoder_inputs = ort::inputs![
+                    "pixel_values" => ort::value::Tensor::from_array(pixel_values).e()?,
+                    "pixel_position_ids" => ort::value::Tensor::from_array(position_ids).e()?,
+                ];
+
+                let features = {
+                    let mut session = session.lock().unwrap();
+                    let outputs = session.run(encoder_inputs).e()?;
+                    feature_rows(&outputs, output_name, "vision")?
+                };
+                // The encoder emits one row per soft token. If it disagreed with the prompt this
+                // code just built, the text graph's gather over the placeholder positions would
+                // still succeed against whatever rows it was given, and return a confident wrong
+                // vector — so it is checked rather than assumed.
+                if features.0 != inputs.n_soft_tokens {
+                    return Err(BackendError::Inference(format!(
+                        "the vision encoder returned {} feature rows but the prompt carries {} \
+                         image placeholders",
+                        features.0, inputs.n_soft_tokens
+                    )));
+                }
+                (
+                    inputs.input_ids,
+                    inputs.attention_mask,
+                    output_name.as_str(),
+                    features,
+                )
+            }
+            MediaKind::Audio { .. } => {
+                let (session, output_name) = audio.as_ref().ok_or_else(|| {
+                    BackendError::Unsupported(
+                        "this model directory has no `audio_encoder.onnx`, so audio input cannot \
+                         be embedded"
+                            .to_string(),
+                    )
+                })?;
+                let inputs = media::prepare_audio(item, tokens)?;
+                let n_frames = inputs.n_frames;
+
+                let input_features = ndarray::Array3::from_shape_vec(
+                    (1, n_frames, media::audio::FEATURE_SIZE),
+                    inputs.features,
+                )
+                .e()?;
+                let features_mask =
+                    ndarray::Array2::from_shape_vec((1, n_frames), inputs.features_mask).e()?;
+
+                let encoder_inputs = ort::inputs![
+                    "input_features" => ort::value::Tensor::from_array(input_features).e()?,
+                    "input_features_mask" => ort::value::Tensor::from_array(features_mask).e()?,
+                ];
+
+                let features = {
+                    let mut session = session.lock().unwrap();
+                    let outputs = session.run(encoder_inputs).e()?;
+                    feature_rows(&outputs, output_name, "audio")?
+                };
+                let placeholders = inputs
+                    .input_ids
+                    .len()
+                    .saturating_sub(text_embeddings_backend_core::WRAPPER_TOKENS_PLAIN);
+                if features.0 != placeholders {
+                    return Err(BackendError::Inference(format!(
+                        "the audio encoder returned {} feature rows but the prompt carries {} \
+                         audio placeholders",
+                        features.0, placeholders
+                    )));
+                }
+                (
+                    inputs.input_ids,
+                    inputs.attention_mask,
+                    output_name.as_str(),
+                    features,
+                )
+            }
+        };
+
+        // Stage 2: the text graph, with the encoded features spliced in by name.
+        let length = input_ids.len();
+        let input_ids = ndarray::Array2::from_shape_vec((1, length), input_ids).e()?;
+        let attention_mask = ndarray::Array2::from_shape_vec((1, length), attention_mask).e()?;
+
+        let mut ort_inputs = ort::inputs![
+            "input_ids" => ort::value::Tensor::from_array(input_ids).e()?,
+            "attention_mask" => ort::value::Tensor::from_array(attention_mask).e()?,
+        ];
+
+        let (rows, dim, values) = features;
+        for feature in &self.feature_inputs {
+            let array = if feature.name == feature_name {
+                if dim != feature.dim {
+                    return Err(BackendError::Inference(format!(
+                        "the encoder produced {dim}-wide features but the text graph declares \
+                         `{}` as {}-wide",
+                        feature.name, feature.dim
+                    )));
+                }
+                ndarray::Array2::from_shape_vec((rows, dim), values.clone()).e()?
+            } else {
+                // Every modality the graph declares but this request does not use. Required, and
+                // required at the declared width — see `empty_features`.
+                empty_features(feature.dim)
+            };
+            ort_inputs.push((
+                feature.name.clone().into(),
+                ort::value::Tensor::from_array(array).e()?.into(),
+            ));
+        }
+
+        let mut session = self.session.lock().unwrap();
+        let outputs = session.run(ort_inputs).e()?;
+        sentence_embedding(&outputs)
+    }
+
     fn prepare_ort_inputs(
         &self,
         input_ids: ndarray::Array2<i64>,
@@ -650,6 +1200,20 @@ impl OrtBackend {
             }
         }
 
+        // A chained export's text graph requires a tensor for every modality it declares, even on
+        // a pure text request: `model.onnx` takes `image_features`, `video_features` and
+        // `audio_features` unconditionally and fails to run if any is missing. A plain text
+        // sequence contains no placeholder tokens, so every one of them is zero-length — which is
+        // also why `/embed` works at all on this model. `feature_inputs` is empty for every other
+        // export, making this loop a no-op there.
+        for feature in &self.feature_inputs {
+            let array = empty_features(feature.dim);
+            inputs.push((
+                feature.name.clone().into(),
+                ort::value::Tensor::from_array(array).e()?.into(),
+            ));
+        }
+
         Ok(inputs)
     }
 }
@@ -676,12 +1240,13 @@ impl Backend for OrtBackend {
             .any(|output| TOKEN_EMBEDDING_OUTPUTS.contains(&output.name()))
     }
 
-    /// True once at least one media graph loaded.
+    /// The geometry of whichever media layout loaded, or `None` for a text-only directory.
     ///
     /// Queried exactly once at start-up and cached by the `text-embeddings-backend` wrapper, so
-    /// the router can refuse a media request without a round trip to the backend thread.
-    fn supports_media(&self) -> bool {
-        self.vision_session.is_some() || self.audio_session.is_some()
+    /// the router can both refuse a media request and budget an accepted one without a round trip
+    /// to the backend thread.
+    fn media_geometry(&self) -> Option<MediaGeometry> {
+        self.media_geometry
     }
 
     fn embed_media(&self, batch: MediaBatch) -> Result<Embeddings, BackendError> {
@@ -691,12 +1256,12 @@ impl Backend for OrtBackend {
             ));
         }
         if batch.len() > MAX_MEDIA_ITEMS_PER_REQUEST {
-            // Open question, settled conservatively: `pixel_values` is `[images, 3, H, W]` while
-            // `input_ids` is `[batch, length]`. The two axes agree only at one media item per
-            // sequence. Batching several *sequences*, each with its own single image, would also
-            // need right-padding of the placeholder runs, and audio would additionally need
-            // `input_features` padded to a common frame count with `input_features_mask` carrying
-            // the difference. Neither is exercised by any fixture, so rather than ship an
+            // Open question, settled conservatively: the media tensors are indexed by image or
+            // clip while `input_ids` is indexed by sequence. The two axes agree only at one media
+            // item per sequence. Batching several *sequences*, each with its own single image,
+            // would also need right-padding of the placeholder runs, and audio would additionally
+            // need `input_features` padded to a common frame count with `input_features_mask`
+            // carrying the difference. Neither is exercised by any fixture, so rather than ship an
             // unverified splice this refuses and says why.
             return Err(BackendError::Inference(format!(
                 "this build embeds {MAX_MEDIA_ITEMS_PER_REQUEST} media item per request, got {}",
@@ -708,75 +1273,21 @@ impl Backend for OrtBackend {
             .media_tokens
             .as_ref()
             .ok_or_else(|| unsupported_media("this model directory"))?;
+        let graphs = self
+            .media_graphs
+            .as_ref()
+            .ok_or_else(|| unsupported_media("this model directory"))?;
         let item = &batch.items[0];
 
-        let embedding = match item.kind {
-            MediaKind::Image => {
-                let session = self.vision_session.as_ref().ok_or_else(|| {
-                    BackendError::Unsupported(
-                        "this model directory has no `vision_model.onnx`, so image input cannot be \
-                         embedded"
-                            .to_string(),
-                    )
-                })?;
-                let inputs = media::prepare_image(item, tokens)?;
-                let length = inputs.input_ids.len();
-
-                let input_ids =
-                    ndarray::Array2::from_shape_vec((1, length), inputs.input_ids).e()?;
-                let attention_mask =
-                    ndarray::Array2::from_shape_vec((1, length), inputs.attention_mask).e()?;
-                let pixel_values = ndarray::Array4::from_shape_vec(
-                    (1, 3, media::image::IMAGE_SIZE, media::image::IMAGE_SIZE),
-                    inputs.pixel_values,
-                )
-                .e()?;
-
-                let ort_inputs = ort::inputs![
-                    "input_ids" => ort::value::Tensor::from_array(input_ids).e()?,
-                    "attention_mask" => ort::value::Tensor::from_array(attention_mask).e()?,
-                    "pixel_values" => ort::value::Tensor::from_array(pixel_values).e()?,
-                ];
-
-                let mut session = session.lock().unwrap();
-                let outputs = session.run(ort_inputs).e()?;
-                sentence_embedding(&outputs)?
+        let embedding = match graphs {
+            MediaGraphs::SelfContained { vision, audio } => {
+                self.embed_media_self_contained(item, tokens, vision, audio)?
             }
-            MediaKind::Audio { .. } => {
-                let session = self.audio_session.as_ref().ok_or_else(|| {
-                    BackendError::Unsupported(
-                        "this model directory has no `audio_model.onnx`, so audio input cannot be \
-                         embedded"
-                            .to_string(),
-                    )
-                })?;
-                let inputs = media::prepare_audio(item, tokens)?;
-                let length = inputs.input_ids.len();
-                let n_frames = inputs.n_frames;
-
-                let input_ids =
-                    ndarray::Array2::from_shape_vec((1, length), inputs.input_ids).e()?;
-                let attention_mask =
-                    ndarray::Array2::from_shape_vec((1, length), inputs.attention_mask).e()?;
-                let features = ndarray::Array3::from_shape_vec(
-                    (1, n_frames, media::audio::FEATURE_SIZE),
-                    inputs.features,
-                )
-                .e()?;
-                let features_mask =
-                    ndarray::Array2::from_shape_vec((1, n_frames), inputs.features_mask).e()?;
-
-                let ort_inputs = ort::inputs![
-                    "input_ids" => ort::value::Tensor::from_array(input_ids).e()?,
-                    "attention_mask" => ort::value::Tensor::from_array(attention_mask).e()?,
-                    "input_features" => ort::value::Tensor::from_array(features).e()?,
-                    "input_features_mask" => ort::value::Tensor::from_array(features_mask).e()?,
-                ];
-
-                let mut session = session.lock().unwrap();
-                let outputs = session.run(ort_inputs).e()?;
-                sentence_embedding(&outputs)?
-            }
+            MediaGraphs::Chained {
+                vision,
+                audio,
+                image_config,
+            } => self.embed_media_chained(item, tokens, vision, audio, image_config)?,
         };
 
         let mut embeddings = HashMap::with_capacity_and_hasher(1, BuildNoHashHasher::default());
@@ -1041,6 +1552,43 @@ impl Backend for OrtBackend {
 /// inside the graph, norm exactly 1.0 — which is why the media path needs none of the pooling
 /// machinery the text path carries. `token_embeddings` is also exported, but a media request has
 /// no use for per-placeholder-token vectors, so it is ignored.
+/// Extract one chained encoder's `[rows, dim]` feature matrix as `(rows, dim, values)`.
+///
+/// Copied out of the session's own output so the encoder's lock can be released before the text
+/// session is taken.
+fn feature_rows(
+    outputs: &ort::session::SessionOutputs,
+    name: &str,
+    label: &str,
+) -> Result<(usize, usize, Vec<f32>), BackendError> {
+    let values = outputs
+        .get(name)
+        .ok_or_else(|| {
+            BackendError::Inference(format!(
+                "the {label} encoder did not return its declared `{name}` output"
+            ))
+        })?
+        .try_extract_array::<f32>()
+        .e()?;
+
+    match values.shape() {
+        [rows, dim] => {
+            let (rows, dim) = (*rows, *dim);
+            let flat = values
+                .to_shape((rows, dim))
+                .map_err(|e| BackendError::Inference(e.to_string()))?
+                .iter()
+                .copied()
+                .collect();
+            Ok((rows, dim, flat))
+        }
+        shape => Err(BackendError::Inference(format!(
+            "the {label} encoder returned `{name}` with shape {shape:?}; a chained encoder must \
+             return a rank-2 `[tokens, features]` tensor"
+        ))),
+    }
+}
+
 fn sentence_embedding(outputs: &ort::session::SessionOutputs) -> Result<Vec<f32>, BackendError> {
     let values = outputs
         .get("sentence_embedding")

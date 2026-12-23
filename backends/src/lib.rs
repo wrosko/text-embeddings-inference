@@ -13,9 +13,10 @@ use tracing::{instrument, Span};
 
 pub use text_embeddings_backend_core::{
     audio_frames_for_samples, audio_tokens_for_frames, media_token_budget, BackendError, Batch,
-    Embedding, Embeddings, MediaBatch, MediaBudgetError, MediaDeclaration, MediaItem, MediaKind,
-    ModelType, OtlpProtocol, Pool, AUDIO_SAMPLING_RATE, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES,
-    IMAGE_PATCH_TOKENS, MAX_MEDIA_ITEMS_PER_REQUEST, MEDIA_WRAPPER_TOKENS,
+    Embedding, Embeddings, MediaBatch, MediaBudgetError, MediaDeclaration, MediaGeometry,
+    MediaGeometryError, MediaItem, MediaKind, ModelType, OtlpProtocol, Pool, AUDIO_SAMPLING_RATE,
+    DEFAULT_MAX_MEDIA_PAYLOAD_BYTES, IMAGE_PATCH_TOKENS, MAX_MEDIA_ITEMS_PER_REQUEST,
+    MEDIA_WRAPPER_TOKENS,
 };
 use text_embeddings_backend_core::{Backend as CoreBackend, Predictions};
 
@@ -91,6 +92,11 @@ pub struct Backend {
     /// Whether the backend can embed non-text input. Cached at startup exactly like
     /// `supports_token_embeddings`, so the request path can refuse media without a round trip.
     pub supports_media: bool,
+    /// How the loaded model's processor turns a declared payload into placeholder tokens, or
+    /// `None` when it has no media encoder. Cached alongside `supports_media` because the request
+    /// path needs it to *budget* an accepted media request, not only to admit one — the rule is
+    /// per-model and only the backend knows which model loaded.
+    pub media_geometry: Option<MediaGeometry>,
     pub model_type: ModelType,
 }
 
@@ -124,6 +130,7 @@ impl Backend {
         let padded_model = backend.is_padded();
         let max_batch_size = backend.max_batch_size();
         let supports_token_embeddings = backend.supports_token_embeddings();
+        let media_geometry = backend.media_geometry();
         let supports_media = backend.supports_media();
 
         let (health_sender, health_receiver) = watch::channel(false);
@@ -138,6 +145,7 @@ impl Backend {
             max_batch_size,
             supports_token_embeddings,
             supports_media,
+            media_geometry,
             model_type,
         })
     }
@@ -1117,6 +1125,7 @@ mod tests {
         let (backend_sender, backend_receiver) = mpsc::channel(8);
         let (health_sender, health_receiver) = watch::channel(true);
         let supports_token_embeddings = backend.supports_token_embeddings();
+        let media_geometry = backend.media_geometry();
         let supports_media = backend.supports_media();
         Backend {
             backend_sender,
@@ -1130,6 +1139,7 @@ mod tests {
             max_batch_size: None,
             supports_token_embeddings,
             supports_media,
+            media_geometry,
             model_type: ModelType::Embedding(Pool::Cls),
         }
     }

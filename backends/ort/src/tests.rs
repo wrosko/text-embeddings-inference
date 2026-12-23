@@ -20,10 +20,13 @@ fn backend(graph: &[u8], padding_side: PaddingSide, pool: Pool) -> OrtBackend {
     OrtBackend {
         session: Mutex::new(session),
         // No media graphs: these fixtures are text-only, so this backend must behave exactly as
-        // it did before media existed, `supports_media() == false` included.
-        vision_session: None,
-        audio_session: None,
+        // it did before media existed, `supports_media() == false` included. `feature_inputs` is
+        // empty for the same reason — a text-only graph declares no encoded-feature inputs, so the
+        // text path appends nothing extra.
+        media_graphs: None,
         media_tokens: None,
+        media_geometry: None,
+        feature_inputs: Vec::new(),
         config: Config {
             pad_token_id: Some(0),
             hidden_size: Some(2),
@@ -170,5 +173,102 @@ fn config_names_are_resolved_for_past_key_values() {
         config.past_key_values_shape(),
         Err(BackendError::Start(message))
             if message.contains("`num_hidden_layers` or `n_layer` is required")
+    ));
+}
+
+/// A chained export's unused modalities must be fed a `[0, dim]` tensor at the width the *graph*
+/// declared, not at a width this crate assumed.
+///
+/// This is the shape that silently returns a plausible-but-wrong vector when it is wrong: the text
+/// graph gathers over the placeholder positions, and a mis-shaped feature tensor can still
+/// produce 768 finite numbers. Asserted here, and exercised end to end by every plain `/embed`
+/// request on such a model — which is only servable *because* these tensors are supplied.
+#[test]
+fn empty_features_are_zero_rows_at_the_declared_width() {
+    for dim in [1usize, 512, 768] {
+        let array = empty_features(dim);
+        assert_eq!(array.shape(), &[0, dim]);
+        assert_eq!(array.len(), 0);
+        assert!(ort::value::Tensor::from_array(array).is_ok());
+    }
+}
+
+/// An encoder whose output the text graph does not take is refused at start-up, naming both
+/// sides. This is what makes the chained hand-off graph-derived rather than filename-derived.
+#[test]
+fn an_encoder_that_does_not_compose_is_refused() {
+    let declared = vec![
+        FeatureInput {
+            name: "audio_features".to_string(),
+            dim: 512,
+        },
+        FeatureInput {
+            name: "image_features".to_string(),
+            dim: 512,
+        },
+    ];
+
+    assert!(require_feature_sink(&declared, "image_features", "vision").is_ok());
+    assert!(require_feature_sink(&declared, "audio_features", "audio").is_ok());
+
+    let err = require_feature_sink(&declared, "video_features", "video")
+        .expect_err("the text graph does not take `video_features`");
+    assert!(matches!(err, BackendError::Start(_)), "{err}");
+    let message = err.to_string();
+    assert!(message.contains("video_features"), "{message}");
+    assert!(message.contains("image_features"), "{message}");
+
+    // A text graph with no feature inputs composes with nothing, which is the self-contained
+    // layout: there is no encoder output it could accept.
+    assert!(require_feature_sink(&[], "image_features", "vision").is_err());
+}
+
+/// `config.json` nests EmbeddingGemma 2's token ids under `text_config` and OmniDeBERTa's at the
+/// top level. Both are read, top level first, so neither model needs the other's spelling.
+#[test]
+fn nested_and_flat_token_ids_both_resolve() {
+    let gemma: Config = serde_json::from_str(
+        r#"{"text_config": {"bos_token_id": 2, "eos_token_id": 1, "pad_token_id": 0},
+            "eoa_token_index": 258883, "vision_soft_tokens_per_image": 280,
+            "vision_config": {"patch_size": 16, "pooling_kernel_size": 3}}"#,
+    )
+    .unwrap();
+    assert_eq!(gemma.resolved_bos_token_id(), Some(2));
+    assert_eq!(gemma.resolved_eos_token_id(), Some(1));
+    assert_eq!(gemma.resolved_pad_token_id(), Some(0));
+    // Spelled `_index` rather than `_id` in this checkpoint.
+    assert_eq!(gemma.resolved_eoa_token_id(), Some(258_883));
+    assert_eq!(gemma.vision_soft_tokens_per_image, Some(280));
+    assert_eq!(
+        gemma.vision_config.as_ref().and_then(|v| v.patch_size),
+        Some(16)
+    );
+
+    let omni: Config = serde_json::from_str(
+        r#"{"bos_token_id": 1, "eos_token_id": 2, "pad_token_id": 0, "eoa_token_id": 128004}"#,
+    )
+    .unwrap();
+    assert_eq!(omni.resolved_bos_token_id(), Some(1));
+    assert_eq!(omni.resolved_eos_token_id(), Some(2));
+    assert_eq!(omni.resolved_pad_token_id(), Some(0));
+    assert_eq!(omni.resolved_eoa_token_id(), Some(128_004));
+
+    // A text-only config names none of them, and must not start claiming defaults.
+    let text_only: Config = serde_json::from_str(r#"{"hidden_size": 768}"#).unwrap();
+    assert_eq!(text_only.resolved_bos_token_id(), None);
+    assert_eq!(text_only.resolved_eoa_token_id(), None);
+}
+
+/// A text-only directory keeps answering "no media", and now also publishes no geometry — the two
+/// are derived from the same thing and cannot disagree.
+#[test]
+fn a_text_only_backend_publishes_no_geometry() {
+    let backend = backend(POOLED_OUTPUT, PaddingSide::Right, Pool::Mean);
+    assert!(!backend.supports_media());
+    assert!(backend.media_geometry().is_none());
+    assert!(backend.feature_inputs.is_empty());
+    assert!(matches!(
+        backend.embed_media(MediaBatch::from_items(Vec::new())),
+        Err(BackendError::Inference(_))
     ));
 }

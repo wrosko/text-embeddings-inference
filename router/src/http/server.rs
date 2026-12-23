@@ -1177,45 +1177,18 @@ async fn embed_media(
         })?;
     }
 
-    // ----- Step 2: the token budget, from declarations only. -----------------------------------
+    // ----- Step 2: capability, as the geometry the budget needs. ------------------------------
     //
-    // `MediaInput::declaration` yields a byte-free `MediaDeclaration`, so this cannot accidentally
-    // depend on decoded content: a 100 MB upload is refused here, on its declared size, before
-    // anything base64-decodes a body. The number it returns is the *exact* sequence length the
-    // backend will build — 261 ids for an image at any resolution, `sscp(sscp(frames)) + 5` for a
-    // clip of the declared duration — so it is both the admission receipt and the splice length.
-    let declarations: Vec<MediaDeclaration> = inputs.iter().map(|i| i.declaration()).collect();
-    let compute_tokens = media_token_budget(
-        &declarations,
-        info.max_batch_tokens,
-        DEFAULT_MAX_MEDIA_PAYLOAD_BYTES,
-    )
-    .map_err(|err| {
-        tracing::error!("{err}");
-        metrics::counter!("te_request_failure", "err" => "validation").increment(1);
-        let error_type = match err {
-            MediaBudgetError::Empty => ErrorType::Empty,
-            MediaBudgetError::TooManyItems { .. }
-            | MediaBudgetError::PayloadTooLarge { .. }
-            | MediaBudgetError::OverBudget { .. } => ErrorType::Validation,
-        };
-        ErrorResponse {
-            error: err.to_string(),
-            error_type,
-        }
-    })?;
-
-    // ----- Step 3: capability. ----------------------------------------------------------------
-    //
-    // Checked against the flag cached at startup, so this costs no round trip to the backend
-    // thread. Deliberately AFTER validation: a malformed or oversized request should be told it
-    // is malformed even on a build that will never serve media.
-    if !infer.supports_media() {
+    // Read from the value cached at startup, so this costs no round trip to the backend thread.
+    // It comes before the budget rather than after it only because the budget is *not computable*
+    // without it: how a declared payload becomes placeholder tokens is a per-model rule, and the
+    // backend is the only thing that knows which model loaded. A build with no media encoder has
+    // no geometry, which is the same question `supports_media()` answers.
+    let Some(geometry) = infer.media_geometry() else {
         let mime_types: Vec<&str> = inputs.iter().map(|i| i.mime_type()).collect();
         let message = format!(
-            "no backend supports media inputs: this model directory has no `vision_model.onnx` or \
-             `audio_model.onnx`, so the {} payload(s) ({}) worth {compute_tokens} tokens cannot be \
-             embedded",
+            "no backend supports media inputs: this model directory has no media graph next to \
+             its text graph, so the {} payload(s) ({}) cannot be embedded",
             inputs.len(),
             mime_types.join(", ")
         );
@@ -1226,7 +1199,38 @@ async fn embed_media(
             error_type: ErrorType::Unsupported,
         }
         .into());
-    }
+    };
+
+    // ----- Step 3: the token budget, from declarations and the geometry only. ------------------
+    //
+    // `MediaInput::declaration` yields a byte-free `MediaDeclaration`, so this cannot accidentally
+    // depend on decoded content: a 100 MB upload is refused here, on its declared size, before
+    // anything base64-decodes a body. The number it returns is the *exact* sequence length the
+    // backend will build for the declared shape and duration, so it is both the admission receipt
+    // and the splice length. A payload that turns out to be bigger than declared is refused by the
+    // backend rather than served at a size that never passed this check.
+    let declarations: Vec<MediaDeclaration> = inputs.iter().map(|i| i.declaration()).collect();
+    let compute_tokens = media_token_budget(
+        &declarations,
+        &geometry,
+        info.max_batch_tokens,
+        DEFAULT_MAX_MEDIA_PAYLOAD_BYTES,
+    )
+    .map_err(|err| {
+        tracing::error!("{err}");
+        metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+        let error_type = match err {
+            MediaBudgetError::Empty => ErrorType::Empty,
+            MediaBudgetError::TooManyItems { .. }
+            | MediaBudgetError::PayloadTooLarge { .. }
+            | MediaBudgetError::Geometry { .. }
+            | MediaBudgetError::OverBudget { .. } => ErrorType::Validation,
+        };
+        ErrorResponse {
+            error: err.to_string(),
+            error_type,
+        }
+    })?;
 
     // ----- Step 4: decode, then infer. --------------------------------------------------------
     //
@@ -1250,7 +1254,17 @@ async fn embed_media(
     })?;
     let compute_chars = data.len();
 
-    let item = MediaItem::new(declaration, mime_type, data);
+    let item = MediaItem::new(declaration, &geometry, mime_type, data).map_err(|err| {
+        // Unreachable: `media_token_budget` above computed the same number from the same
+        // declaration and the same geometry. Mapped rather than unwrapped so a future divergence
+        // is a 422, not a panic in a request handler.
+        tracing::error!("{err}");
+        metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+        ErrorResponse {
+            error: err.to_string(),
+            error_type: ErrorType::Validation,
+        }
+    })?;
 
     let permit = infer.try_acquire_permit().map_err(ErrorResponse::from)?;
     let response = infer
