@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::layers::{apply_rotary, get_inv_freqs, HiddenAct, Linear, RMSNorm, RopeParameters};
-use crate::models::Model;
+use crate::layers::{apply_rotary, get_inv_freqs, HiddenAct, Linear, RMSNorm};
+use crate::models::{AttentionType, Model, RopeParametersByAttention};
 
 use candle::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::{Embedding, Module, VarBuilder};
@@ -48,7 +48,7 @@ pub struct EmbeddingGemma2TextConfig {
     pub num_hidden_layers: usize,
     pub num_key_value_heads: usize,
     pub rms_norm_eps: f32,
-    pub rope_parameters: HashMap<AttentionType, RopeParameters>,
+    pub rope_parameters: RopeParametersByAttention,
     // NOTE: Unlike Gemma3, this is the inclusive radius of the bidirectional window i.e. a token
     // attends to every position with `abs(i - j) <= sliding_window`
     pub sliding_window: usize,
@@ -60,13 +60,6 @@ pub struct EmbeddingGemma2TextConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct EmbeddingGemma2Config {
     pub text_config: EmbeddingGemma2TextConfig,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttentionType {
-    FullAttention,
-    SlidingAttention,
 }
 
 impl EmbeddingGemma2TextConfig {
@@ -680,14 +673,15 @@ impl RotaryEmbedding {
             Some(layer_idx) => config.layer_dims(layer_idx).0,
             None => config.head_dim,
         };
-        let rope_theta = match config.rope_parameters.get(&attention_type) {
-            Some(rope_parameters) => rope_parameters.rope_theta,
+        let rope_parameters = match config.rope_parameters.get(attention_type) {
+            Some(rope_parameters) => rope_parameters,
             None => candle::bail!(
                 "`rope_parameters` for `{attention_type:?}` is not defined in the `config.json`"
             ),
         };
+        let inv_freqs = get_inv_freqs(dim, rope_parameters.rope_theta, device, None)?;
         Ok(Self {
-            inv_freqs: get_inv_freqs(dim, rope_theta, device, None)?,
+            inv_freqs: rope_parameters.scale(inv_freqs)?,
             dim,
         })
     }
