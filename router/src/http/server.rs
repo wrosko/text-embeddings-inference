@@ -1,7 +1,8 @@
 /// HTTP Server logic
 use crate::http::types::{
-    DecodeRequest, DecodeResponse, EmbedAllRequest, EmbedAllResponse, EmbedRequest, EmbedResponse,
-    EmbedSparseRequest, EmbedSparseResponse, Embedding, EncodingFormat, Input, InputIds, InputType,
+    DecodeRequest, DecodeResponse, EmbedAllRequest, EmbedAllResponse, EmbedMediaRequest,
+    EmbedMediaResponse, EmbedRequest, EmbedResponse, EmbedSparseRequest, EmbedSparseResponse,
+    Embedding, EncodingFormat, Input, InputIds, InputType, MediaInput, MediaInputs, MediaSource,
     OpenAICompatEmbedding, OpenAICompatErrorResponse, OpenAICompatRequest, OpenAICompatResponse,
     OpenAICompatUsage, PredictInput, PredictRequest, PredictResponse, Prediction, Rank,
     RerankRequest, RerankResponse, Sequence, SimilarityInput, SimilarityParameters,
@@ -30,7 +31,10 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use simsimd::SpatialSimilarity;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use text_embeddings_backend::BackendError;
+use text_embeddings_backend::{
+    media_token_budget, BackendError, MediaBudgetError, MediaDeclaration, MediaItem,
+    DEFAULT_MAX_MEDIA_PAYLOAD_BYTES,
+};
 use text_embeddings_core::infer::{
     AllEmbeddingsInferResponse, Infer, InferMetadata, PooledEmbeddingsInferResponse,
 };
@@ -1100,6 +1104,182 @@ async fn embed_all(
     Ok((headers, Json(response)))
 }
 
+/// Get Embeddings for non-text input.
+///
+/// One media item per request — see `MediaBudgetError::TooManyItems` for why. The response is the
+/// same envelope `/embed` uses: a list of vectors, one per input.
+#[utoipa::path(
+post,
+tag = "Text Embeddings Inference",
+path = "/embed_media",
+request_body = EmbedMediaRequest,
+responses(
+(status = 200, description = "Embeddings", body = EmbedMediaResponse),
+(status = 501, description = "The loaded model has no media graph", body = ErrorResponse,
+example = json ! ({"error": "no backend supports media inputs", "error_type": "unsupported"})),
+(status = 429, description = "Model is overloaded", body = ErrorResponse,
+example = json ! ({"error": "Model is overloaded", "error_type": "overloaded"})),
+(status = 400, description = "Batch is empty", body = ErrorResponse,
+example = json ! ({"error": "Batch is empty", "error_type": "empty"})),
+(status = 422, description = "Batch size, payload size or token budget error", body = ErrorResponse,
+example = json ! ({"error": "Batch size error", "error_type": "validation"})),
+)
+)]
+#[instrument(
+    skip_all,
+    fields(
+        compute_chars,
+        compute_tokens,
+        total_time,
+        tokenization_time,
+        queue_time,
+        inference_time
+    )
+)]
+async fn embed_media(
+    infer: Extension<Infer>,
+    info: Extension<Info>,
+    Extension(context): Extension<Option<opentelemetry::Context>>,
+    Json(req): Json<EmbedMediaRequest>,
+) -> Result<(HeaderMap, Json<EmbedMediaResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let span = tracing::Span::current();
+    if let Some(context) = context {
+        span.set_parent(context);
+    }
+
+    let start_time = Instant::now();
+    metrics::counter!("te_request_count", "method" => "media").increment(1);
+
+    let normalize = req.normalize;
+    let inputs = req.inputs.into_vec();
+
+    // ----- Step 1: client batch size. Cheapest possible check, no payload touched. -------------
+    if inputs.is_empty() {
+        let message = "`inputs` cannot be empty".to_string();
+        tracing::error!("{message}");
+        metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+        Err(ErrorResponse {
+            error: message,
+            error_type: ErrorType::Empty,
+        })?;
+    }
+    if inputs.len() > info.max_client_batch_size {
+        let message = format!(
+            "batch size {} > maximum allowed batch size {}",
+            inputs.len(),
+            info.max_client_batch_size
+        );
+        tracing::error!("{message}");
+        metrics::counter!("te_request_failure", "err" => "batch_size").increment(1);
+        Err(ErrorResponse {
+            error: message,
+            error_type: ErrorType::Validation,
+        })?;
+    }
+
+    // ----- Step 2: the token budget, from declarations only. -----------------------------------
+    //
+    // `MediaInput::declaration` yields a byte-free `MediaDeclaration`, so this cannot accidentally
+    // depend on decoded content: a 100 MB upload is refused here, on its declared size, before
+    // anything base64-decodes a body. The number it returns is the *exact* sequence length the
+    // backend will build — 261 ids for an image at any resolution, `sscp(sscp(frames)) + 5` for a
+    // clip of the declared duration — so it is both the admission receipt and the splice length.
+    let declarations: Vec<MediaDeclaration> = inputs.iter().map(|i| i.declaration()).collect();
+    let compute_tokens = media_token_budget(
+        &declarations,
+        info.max_batch_tokens,
+        DEFAULT_MAX_MEDIA_PAYLOAD_BYTES,
+    )
+    .map_err(|err| {
+        tracing::error!("{err}");
+        metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+        let error_type = match err {
+            MediaBudgetError::Empty => ErrorType::Empty,
+            MediaBudgetError::TooManyItems { .. }
+            | MediaBudgetError::PayloadTooLarge { .. }
+            | MediaBudgetError::OverBudget { .. } => ErrorType::Validation,
+        };
+        ErrorResponse {
+            error: err.to_string(),
+            error_type,
+        }
+    })?;
+
+    // ----- Step 3: capability. ----------------------------------------------------------------
+    //
+    // Checked against the flag cached at startup, so this costs no round trip to the backend
+    // thread. Deliberately AFTER validation: a malformed or oversized request should be told it
+    // is malformed even on a build that will never serve media.
+    if !infer.supports_media() {
+        let mime_types: Vec<&str> = inputs.iter().map(|i| i.mime_type()).collect();
+        let message = format!(
+            "no backend supports media inputs: this model directory has no `vision_model.onnx` or \
+             `audio_model.onnx`, so the {} payload(s) ({}) worth {compute_tokens} tokens cannot be \
+             embedded",
+            inputs.len(),
+            mime_types.join(", ")
+        );
+        tracing::error!("{message}");
+        metrics::counter!("te_request_failure", "err" => "unsupported").increment(1);
+        return Err(ErrorResponse {
+            error: message,
+            error_type: ErrorType::Unsupported,
+        }
+        .into());
+    }
+
+    // ----- Step 4: decode, then infer. --------------------------------------------------------
+    //
+    // Only now are any bytes read. `media_token_budget` has already passed, which is the whole
+    // point of the ordering: the declaration gates the decode, never the other way round.
+    let input = inputs
+        .into_iter()
+        .next()
+        .expect("the budget admitted a non-empty batch. This is a bug.");
+    let mime_type = input.mime_type().to_string();
+    let declaration = declarations[0];
+
+    let data = input.source().decode().map_err(|err| {
+        let message = format!("could not read the media payload: {err}");
+        tracing::error!("{message}");
+        metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+        ErrorResponse {
+            error: message,
+            error_type: ErrorType::Validation,
+        }
+    })?;
+    let compute_chars = data.len();
+
+    let item = MediaItem::new(declaration, mime_type, data);
+
+    let permit = infer.try_acquire_permit().map_err(ErrorResponse::from)?;
+    let response = infer
+        .embed_media(item, normalize, permit)
+        .await
+        .map_err(ErrorResponse::from)?;
+
+    metrics::counter!("te_request_success", "method" => "media").increment(1);
+
+    // `x-compute-characters` is the decoded payload size in bytes — there are no characters in a
+    // PNG — and `x-compute-tokens` is the sequence length the request was admitted for, which the
+    // backend also built for an image and never exceeded for a clip.
+    let metadata = ResponseMetadata::new(
+        compute_chars,
+        compute_tokens,
+        start_time,
+        response.metadata.tokenization,
+        response.metadata.queue,
+        response.metadata.inference,
+    );
+    metadata.record_span(&span);
+    metadata.record_metrics();
+
+    Ok((
+        HeaderMap::from(metadata),
+        Json(EmbedMediaResponse(vec![response.results])),
+    ))
+}
+
 /// OpenAI compatible route. Returns a 424 status code if the model is not an embedding model.
 #[utoipa::path(
 post,
@@ -1648,6 +1828,7 @@ pub async fn run(
     embed,
     embed_all,
     embed_sparse,
+    embed_media,
     openai_embed,
     similarity,
     tokenize,
@@ -1697,6 +1878,11 @@ pub async fn run(
     DecodeRequest,
     DecodeResponse,
     ErrorType,
+    MediaSource,
+    MediaInput,
+    MediaInputs,
+    EmbedMediaRequest,
+    EmbedMediaResponse,
     )
     ),
     tags(
@@ -1766,6 +1952,7 @@ pub async fn run(
         .route("/embed", post(embed))
         .route("/embed_all", post(embed_all))
         .route("/embed_sparse", post(embed_sparse))
+        .route("/embed_media", post(embed_media))
         .route("/predict", post(predict))
         .route("/rerank", post(rerank))
         .route("/similarity", post(similarity))
@@ -1988,6 +2175,7 @@ impl From<&ErrorType> for StatusCode {
             ErrorType::Tokenizer => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorType::Validation => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorType::Empty => StatusCode::BAD_REQUEST,
+            ErrorType::Unsupported => StatusCode::NOT_IMPLEMENTED,
         }
     }
 }
