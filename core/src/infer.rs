@@ -3,7 +3,9 @@ use crate::tokenization::{EncodingInput, RawEncoding, Tokenization};
 use crate::TextEmbeddingsError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use text_embeddings_backend::{Backend, BackendError, Embedding, MediaBatch, MediaItem, ModelType};
+use text_embeddings_backend::{
+    Backend, BackendError, Embedding, MediaBatch, MediaGeometry, MediaItem, ModelType,
+};
 use tokenizers::TruncationDirection;
 use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::instrument;
@@ -490,6 +492,15 @@ impl Infer {
     #[instrument(skip(self))]
     pub fn supports_media(&self) -> bool {
         self.backend.supports_media
+    }
+
+    /// How the loaded model turns a declared media payload into placeholder tokens.
+    ///
+    /// `None` for a backend with no media encoder. Read from the value cached at startup, so the
+    /// request path can budget a media request without a round trip to the backend thread.
+    #[instrument(skip(self))]
+    pub fn media_geometry(&self) -> Option<MediaGeometry> {
+        self.backend.media_geometry
     }
 
     /// Embed one non-text payload and return its pooled vector.

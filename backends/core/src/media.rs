@@ -5,36 +5,51 @@
 //! being tokenized first. Nothing here encodes anything: it carries still-encoded bytes plus the
 //! number of placeholder tokens those bytes will occupy once a backend turns them into one.
 //!
-//! # The count is exact for this family of models
+//! # The count is exact, and it is per-model
 //!
-//! An earlier revision of this seam computed an *upper bound* and documented that conflating it
-//! with the exact count would desync the splice. For the OmniDeBERTa graphs there is no such
-//! problem: both counts are exactly computable before a single byte is decoded.
+//! Two model families are served, and their processors disagree about how an image becomes
+//! tokens. [`MediaGeometry`] is the difference, resolved once at start-up from the model
+//! directory and published by the backend so the request path can budget against the right rule:
 //!
-//! * **Image.** The processor resizes to a fixed `image_size x image_size` square (aspect ratio is
-//!   *not* preserved), so the patch count is `(image_size / patch_size)^2` — **256** at the
-//!   shipped 256/16 — whatever resolution the client uploads. See [`IMAGE_PATCH_TOKENS`].
-//! * **Audio.** The frame count follows from the sample count
-//!   ([`audio_frames_for_samples`]) and the token count from two stride-2 / kernel-3 / pad-1
-//!   convolutions over it ([`audio_tokens_for_frames`]). Both are closed-form in the declared
-//!   duration.
+//! * [`MediaGeometry::OmniDeberta`] resizes to a fixed `image_size x image_size` square (aspect
+//!   ratio is *not* preserved), so the patch count is `(image_size / patch_size)^2` — 256 at the
+//!   shipped 256/16 — whatever resolution the client uploads, and whatever it declares.
+//! * [`MediaGeometry::EmbeddingGemma2`] resizes while *preserving* aspect ratio, to a pixel
+//!   budget. The soft-token count therefore moves with the image's shape: 260 for the 384x256
+//!   fixture, 256 for a square, up to a `max_soft_tokens` cap of 280. It is still **exact** —
+//!   [`aspect_ratio_preserving_size`] is closed-form in the declared width and height, with no
+//!   decode — so the budget stays a receipt rather than becoming an upper bound.
 //!
-//! Each is then wrapped in [`MEDIA_WRAPPER_TOKENS`] framing tokens
-//! (`[CLS] [EMBED] [BO*] ... [/*] [SEP]`), giving 261 ids for one 256x256 image and 55 for a
-//! 2.00 s 16 kHz clip — both verified against the real HF processor.
+//! Audio is the same rule for both: the frame count follows from the sample count
+//! ([`audio_frames_for_samples`]) and the token count from two stride-2 / kernel-3 / pad-1
+//! convolutions over it ([`audio_tokens_for_frames`]). Both are closed-form in the declared
+//! duration, and the two families' audio front ends agree to within 4.2e-4 on the mel features.
 //!
-//! The one place a declaration can still lie is audio duration: a client may declare 1 s and send
-//! 60 s. Admission charges the declared duration; a backend that decodes the payload recomputes
-//! the real count and must refuse anything that exceeds what it was admitted for. See
-//! [`MediaItem::admitted_tokens`].
+//! Each run is then wrapped in framing tokens — five for OmniDeBERTa
+//! (`[CLS] [EMBED] [BO*] ... [/*] [SEP]`), four for EmbeddingGemma 2 (`<bos> <|image> ... <image|>
+//! <eos>`, which has no `[EMBED]` marker) — giving 261 ids for one 256x256 OmniDeBERTa image, 55
+//! for a 2.00 s clip, 264 ids for the 384x256 Gemma image and 54 for the same clip. All four
+//! layouts were produced by running the real HF processors.
+//!
+//! # What a declaration can still get wrong
+//!
+//! Two things, both handled the same way: charge the declared value, then have the backend
+//! recompute from the decoded payload and refuse anything *larger* than what was admitted.
+//!
+//! * **Audio duration.** A client may declare 1 s and send 60 s.
+//! * **Image dimensions**, on `EmbeddingGemma2` only. A client may declare 100x100 (paying for
+//!   81 soft tokens) and send 4000x3000 (which wants 280). Under `OmniDeberta` the declaration
+//!   is ignored outright, because the count cannot depend on it.
+//!
+//! See [`MediaItem::admitted_tokens`].
 //!
 //! # Ordering rule
 //!
 //! The count is computed before anything is decoded. A 100 MB upload has to be refused before
 //! anything allocates a decoder for it. The types enforce that rather than relying on a comment:
 //!
-//! * [`MediaDeclaration`] holds no bytes at all. It is the only input to [`media_token_budget`],
-//!   so the budget is *not expressible* in terms of decoded content.
+//! * [`MediaDeclaration`] holds no bytes at all. It is, with [`MediaGeometry`], the only input to
+//!   [`media_token_budget`], so the budget is *not expressible* in terms of decoded content.
 //! * [`MediaItem`] holds bytes, and is only constructible from a [`MediaDeclaration`] — i.e.
 //!   after a budget has already been computed and granted.
 //!
@@ -43,22 +58,32 @@
 use crate::BackendError;
 use thiserror::Error;
 
-/// `image_size` from `config.json` / `processor_config.json`'s fixed square resize.
+/// `image_size` from OmniDeBERTa's `config.json` — its fixed square resize.
 pub const IMAGE_SIZE: usize = 256;
 
-/// `patch_size` from `config.json`.
+/// `patch_size` from OmniDeBERTa's `config.json`.
 pub const PATCH_SIZE: usize = 16;
 
-/// Placeholder tokens one image occupies: `(image_size / patch_size)^2`.
+/// Placeholder tokens one image occupies under [`MediaGeometry::OmniDeberta`] at the shipped
+/// geometry: `(image_size / patch_size)^2`.
 ///
-/// Exact, not a bound: the processor resizes every image to a fixed square, so a 100x100 and a
-/// 4000x3000 upload both cost exactly this. A backend whose `config.json` implies a different
-/// geometry must refuse to serve media rather than splice at the wrong length — see
-/// `OrtBackend::new`.
+/// Exact, not a bound, and independent of the upload: the processor resizes every image to a
+/// fixed square, so a 100x100 and a 4000x3000 upload both cost exactly this.
 pub const IMAGE_PATCH_TOKENS: usize = (IMAGE_SIZE / PATCH_SIZE) * (IMAGE_SIZE / PATCH_SIZE);
 
-/// Framing tokens around any media run: `[CLS] [EMBED] [BO*] ... [/*] [SEP]`.
-pub const MEDIA_WRAPPER_TOKENS: usize = 5;
+/// Framing tokens around a media run that carries an `[EMBED]` marker:
+/// `[CLS] [EMBED] [BO*] ... [/*] [SEP]`. OmniDeBERTa's layout.
+pub const WRAPPER_TOKENS_WITH_EMBED: usize = 5;
+
+/// Framing tokens around a media run with no `[EMBED]` marker:
+/// `<bos> <|image> ... <image|> <eos>`. EmbeddingGemma 2's layout.
+pub const WRAPPER_TOKENS_PLAIN: usize = 4;
+
+/// Back-compatible alias for [`WRAPPER_TOKENS_WITH_EMBED`].
+///
+/// Kept because it names the only framing that existed before a second model was served; new code
+/// should ask [`MediaGeometry::wrapper_tokens`] instead, since the count is per-model.
+pub const MEDIA_WRAPPER_TOKENS: usize = WRAPPER_TOKENS_WITH_EMBED;
 
 /// The only sample rate the audio front end accepts.
 pub const AUDIO_SAMPLING_RATE: u64 = 16_000;
@@ -79,8 +104,8 @@ pub const DEFAULT_MAX_MEDIA_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 /// Media items allowed in one request.
 ///
-/// One, for now. `pixel_values` is `[images, 3, H, W]` while `input_ids` is `[batch, length]`:
-/// the two axes agree only while there is exactly one media item per sequence. Several images in
+/// One, for now. `pixel_values` is indexed by image while `input_ids` is indexed by sequence: the
+/// two axes agree only while there is exactly one media item per sequence. Several images in
 /// *one* sequence, or several sequences each with their own image, both need a splice policy this
 /// seam does not yet define, so a multi-item request is refused with
 /// [`MediaBudgetError::TooManyItems`] instead of being silently mis-spliced.
@@ -93,7 +118,7 @@ pub const MAX_MEDIA_ITEMS_PER_REQUEST: usize = 1;
 /// `hop_length`:
 /// `floor((n_samples + hop - (frame_length + 1)) / hop) + 1`.
 ///
-/// Verified: 32000 samples (2.00 s @ 16 kHz) -> 199 frames.
+/// Verified: 32000 samples (2.00 s @ 16 kHz) -> 199 frames, for both families.
 pub const fn audio_frames_for_samples(n_samples: u64) -> u64 {
     let min_len = AUDIO_FRAME_LENGTH + 1 - AUDIO_FRAME_LENGTH / 2;
     let n = if n_samples < min_len {
@@ -132,47 +157,340 @@ pub const fn audio_tokens_for_frames(n_frames: u64) -> u64 {
     len
 }
 
-/// What kind of payload this is, and the one piece of metadata its token count depends on.
+// -------------------------------------------------------------------------------------------
+// Geometry
+// -------------------------------------------------------------------------------------------
+
+/// Why a declared payload has no computable token count under a given [`MediaGeometry`].
+///
+/// Distinct from [`MediaBudgetError`] because it carries no request index: these are facts about
+/// one declaration, which [`media_token_budget`] then attributes to a position in the batch.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum MediaGeometryError {
+    #[error(
+        "this model's image token count depends on the image's shape, so `width` and `height` \
+         must be declared alongside the payload. They are used only to compute the token budget, \
+         before anything is decoded; the backend recomputes the real count from the pixels and \
+         refuses a payload that wants more tokens than were declared."
+    )]
+    DimensionsRequired,
+    #[error("declared image dimensions {width}x{height} are not both greater than zero")]
+    DimensionsInvalid { width: u32, height: u32 },
+    #[error(
+        "a {width}x{height} image resizes to {target_width}x{target_height} under this model's \
+         aspect-ratio-preserving rule, which yields no poolable patch grid (each side must reach \
+         at least {side_mult} px). The image is too small, or too extreme in aspect ratio, to \
+         embed."
+    )]
+    ImageTooSmall {
+        width: u32,
+        height: u32,
+        target_width: usize,
+        target_height: usize,
+        side_mult: usize,
+    },
+    #[error(
+        "a {width}x{height} image resizes to {target_width}x{target_height}, which is \
+         {} px and exceeds this model's {target_px} px budget",
+        target_width * target_height
+    )]
+    BudgetExceeded {
+        width: u32,
+        height: u32,
+        target_width: usize,
+        target_height: usize,
+        target_px: usize,
+    },
+}
+
+/// How one model's processor turns a declared payload into placeholder tokens.
+///
+/// Resolved from the model directory at start-up and published by the backend
+/// ([`crate::Backend::media_geometry`]), because the rules genuinely differ between the two
+/// families served and a single hardcoded rule would mis-splice one of them while still returning
+/// a plausible-looking 768-d vector.
+///
+/// Variants are named after the model family rather than after the sizing strategy on purpose:
+/// the framing length is a per-family fact too, and is not derivable from the sizing rule. Adding
+/// a third model means adding a variant here and nothing else on the request path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaGeometry {
+    /// OmniDeBERTa: fixed-square resize, `[EMBED]`-carrying framing.
+    OmniDeberta {
+        /// `image_size` from `config.json`.
+        image_size: usize,
+        /// `patch_size` from `config.json`.
+        patch_size: usize,
+    },
+    /// EmbeddingGemma 2: aspect-ratio-preserving resize to a pixel budget, plain framing.
+    EmbeddingGemma2 {
+        /// `vision_config.patch_size` from `config.json` (16).
+        patch_size: usize,
+        /// `vision_config.pooling_kernel_size` from `config.json` (3).
+        pooling_kernel_size: usize,
+        /// `vision_soft_tokens_per_image` from `config.json` (280). A **cap** on the soft-token
+        /// count, and the thing that fixes the pixel budget — not the count itself.
+        max_soft_tokens: usize,
+    },
+}
+
+impl MediaGeometry {
+    /// Framing tokens wrapped around any media run under this geometry.
+    pub fn wrapper_tokens(&self) -> usize {
+        match self {
+            // `[CLS] [EMBED] [BO*] ... [/*] [SEP]`.
+            MediaGeometry::OmniDeberta { .. } => WRAPPER_TOKENS_WITH_EMBED,
+            // `<bos> <|image> ... <image|> <eos>` — no `[EMBED]` equivalent in this vocabulary.
+            MediaGeometry::EmbeddingGemma2 { .. } => WRAPPER_TOKENS_PLAIN,
+        }
+    }
+
+    /// `max_patches`: the padded first dimension of the vision encoder's `pixel_values`.
+    ///
+    /// `None` for [`MediaGeometry::OmniDeberta`], whose vision graph takes an image rather than
+    /// pre-flattened patches and so has no padded patch axis.
+    pub fn max_patches(&self) -> Option<usize> {
+        match self {
+            MediaGeometry::OmniDeberta { .. } => None,
+            MediaGeometry::EmbeddingGemma2 {
+                pooling_kernel_size,
+                max_soft_tokens,
+                ..
+            } => Some(max_soft_tokens * pooling_kernel_size * pooling_kernel_size),
+        }
+    }
+
+    /// Whether an image's token count depends on the declared width and height.
+    pub fn image_tokens_depend_on_shape(&self) -> bool {
+        matches!(self, MediaGeometry::EmbeddingGemma2 { .. })
+    }
+
+    /// Placeholder tokens one image occupies, framing excluded.
+    ///
+    /// Pure, total, and computable without touching a single byte of payload.
+    pub fn image_placeholder_tokens(
+        &self,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> Result<usize, MediaGeometryError> {
+        match *self {
+            MediaGeometry::OmniDeberta {
+                image_size,
+                patch_size,
+            } => {
+                // Deliberately ignores `width`/`height`: the processor resizes to a fixed square,
+                // so a declaration that disagreed with the payload could not change the count.
+                if patch_size == 0 {
+                    return Ok(0);
+                }
+                let side = image_size / patch_size;
+                Ok(side * side)
+            }
+            MediaGeometry::EmbeddingGemma2 {
+                patch_size,
+                pooling_kernel_size,
+                max_soft_tokens,
+            } => {
+                let (width, height) = match (width, height) {
+                    (Some(w), Some(h)) => (w, h),
+                    _ => return Err(MediaGeometryError::DimensionsRequired),
+                };
+                if width == 0 || height == 0 {
+                    return Err(MediaGeometryError::DimensionsInvalid { width, height });
+                }
+                let max_patches = max_soft_tokens * pooling_kernel_size * pooling_kernel_size;
+                let (target_height, target_width) = aspect_ratio_preserving_size(
+                    height as usize,
+                    width as usize,
+                    patch_size,
+                    max_patches,
+                    pooling_kernel_size,
+                )?;
+
+                let grid_rows = target_height / patch_size;
+                let grid_cols = target_width / patch_size;
+                let tokens = soft_tokens_for_grid(grid_rows, grid_cols, pooling_kernel_size);
+                if tokens == 0 {
+                    return Err(MediaGeometryError::ImageTooSmall {
+                        width,
+                        height,
+                        target_width,
+                        target_height,
+                        side_mult: pooling_kernel_size * patch_size,
+                    });
+                }
+                Ok(tokens)
+            }
+        }
+    }
+
+    /// Placeholder tokens a clip of `duration_ms` occupies, framing excluded.
+    ///
+    /// Identical for both families; only the framing around it differs.
+    pub fn audio_placeholder_tokens(&self, duration_ms: u64) -> usize {
+        // Saturating throughout: a hostile client may declare `u64::MAX` milliseconds and must get
+        // `OverBudget`, not a panic or a wrap.
+        let samples = duration_ms
+            .saturating_mul(AUDIO_SAMPLING_RATE)
+            .saturating_div(1_000);
+        let frames = audio_frames_for_samples(samples);
+        usize::try_from(audio_tokens_for_frames(frames)).unwrap_or(usize::MAX)
+    }
+
+    /// Total sequence length a declared payload produces, framing included.
+    ///
+    /// This is the number charged against `--max-batch-tokens`, and — because it is exact rather
+    /// than a bound — also the `input_ids` length the backend will build.
+    pub fn sequence_tokens(&self, kind: &MediaKind) -> Result<usize, MediaGeometryError> {
+        let placeholders = match *kind {
+            MediaKind::Image { width, height } => self.image_placeholder_tokens(width, height)?,
+            MediaKind::Audio { duration_ms } => self.audio_placeholder_tokens(duration_ms),
+        };
+        Ok(placeholders.saturating_add(self.wrapper_tokens()))
+    }
+}
+
+/// Port of `transformers.models.gemma4.image_processing_gemma4.get_aspect_ratio_preserving_size`.
+///
+/// Returns `(target_height, target_width)`: the largest size that (1) patchifies to at most
+/// `max_patches` patches and (2) has both sides divisible by `pooling_kernel_size * patch_size`.
+///
+/// ```text
+/// target_px = max_patches * patch_size^2
+/// factor    = sqrt(target_px / (height * width))
+/// side_mult = pooling_kernel_size * patch_size
+/// target_h  = floor(factor * height / side_mult) * side_mult
+/// target_w  = floor(factor * width  / side_mult) * side_mult
+/// ```
+///
+/// It is *not* "fit inside a box": it scales to a pixel *budget*, so it happily **upscales**. For
+/// the 384x256 fixture, `target_px = 2520 * 256 = 645120`, `factor = 2.5617...`, `side_mult = 48`,
+/// and the result is 624x960 — a 39x60 patch grid, 2340 patches, 260 soft tokens.
+///
+/// This lives in `backends/core` rather than in the backend because it is the budget: the request
+/// path calls it to admit a declaration and the ORT image preprocessor calls it to pick the resize
+/// target, so the admitted length and the spliced length cannot drift apart.
+///
+/// Arithmetic is `f64` throughout, so no product of two `u32` dimensions can overflow.
+pub fn aspect_ratio_preserving_size(
+    height: usize,
+    width: usize,
+    patch_size: usize,
+    max_patches: usize,
+    pooling_kernel_size: usize,
+) -> Result<(usize, usize), MediaGeometryError> {
+    // The error variants report the source shape, so clamp it back into the `u32` the declaration
+    // carried. Callers only ever pass dimensions that came from a `u32` in the first place.
+    let (src_w, src_h) = (
+        width.min(u32::MAX as usize) as u32,
+        height.min(u32::MAX as usize) as u32,
+    );
+    let side_mult = pooling_kernel_size * patch_size;
+    let target_px = max_patches * patch_size * patch_size;
+    let total_px = height as f64 * width as f64;
+    let factor = (target_px as f64 / total_px).sqrt();
+
+    let mut target_height =
+        (factor * height as f64 / side_mult as f64).floor() as usize * side_mult;
+    let mut target_width = (factor * width as f64 / side_mult as f64).floor() as usize * side_mult;
+
+    // The reference's degenerate branches: one side flooring to zero is rescued by pinning it to
+    // one `side_mult` step and deriving the other from the aspect ratio. Reproduced faithfully so
+    // that a shape the real processor would serve is served here too.
+    if target_height != 0 && target_width == 0 {
+        target_width = side_mult;
+        target_height = (((height as f64 / width as f64).floor() as usize)
+            .saturating_mul(side_mult))
+        .min((max_patches / (pooling_kernel_size * pooling_kernel_size)) * side_mult);
+    } else if target_width != 0 && target_height == 0 {
+        target_height = side_mult;
+        target_width = (((width as f64 / height as f64).floor() as usize)
+            .saturating_mul(side_mult))
+        .min((max_patches / (pooling_kernel_size * pooling_kernel_size)) * side_mult);
+    }
+
+    if target_height == 0 || target_width == 0 {
+        // The reference raises only when *both* sides are zero and otherwise goes on to produce an
+        // empty patch grid. Refusing here instead: an image that pools to nothing would be served
+        // as a four-token prompt wrapped around a zero-row feature tensor, i.e. a confident
+        // embedding of no content at all.
+        return Err(MediaGeometryError::ImageTooSmall {
+            width: src_w,
+            height: src_h,
+            target_width,
+            target_height,
+            side_mult,
+        });
+    }
+
+    if target_height * target_width > target_px {
+        return Err(MediaGeometryError::BudgetExceeded {
+            width: src_w,
+            height: src_h,
+            target_width,
+            target_height,
+            target_px,
+        });
+    }
+    Ok((target_height, target_width))
+}
+
+/// Soft tokens a `grid_rows x grid_cols` patch grid pools down to.
+///
+/// `side_mult = pooling_kernel_size * patch_size` guarantees both grid sides are multiples of
+/// `pooling_kernel_size`, so this is exact. 39x60 -> 2340 / 9 = 260.
+pub fn soft_tokens_for_grid(
+    grid_rows: usize,
+    grid_cols: usize,
+    pooling_kernel_size: usize,
+) -> usize {
+    if pooling_kernel_size == 0 {
+        return 0;
+    }
+    grid_rows * grid_cols / (pooling_kernel_size * pooling_kernel_size)
+}
+
+// -------------------------------------------------------------------------------------------
+// Declarations and budget
+// -------------------------------------------------------------------------------------------
+
+/// What kind of payload this is, and the metadata its token count depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
-    /// An image. Costs [`IMAGE_PATCH_TOKENS`] placeholder tokens at any resolution.
-    Image,
+    /// An image, with the dimensions the client declared.
+    ///
+    /// `None` is accepted and ignored under [`MediaGeometry::OmniDeberta`], where the count cannot
+    /// depend on them; under [`MediaGeometry::EmbeddingGemma2`] it is
+    /// [`MediaGeometryError::DimensionsRequired`].
+    Image {
+        width: Option<u32>,
+        height: Option<u32>,
+    },
     /// An audio clip of a client-declared duration.
     Audio { duration_ms: u64 },
 }
 
 impl MediaKind {
-    /// Placeholder tokens the media run itself occupies, framing excluded.
-    ///
-    /// Pure, total, and computable without touching a single byte of payload.
-    pub fn placeholder_tokens(&self) -> usize {
-        match self {
-            MediaKind::Image => IMAGE_PATCH_TOKENS,
-            MediaKind::Audio { duration_ms } => {
-                // Saturating throughout: a hostile client may declare `u64::MAX` milliseconds and
-                // must get `OverBudget`, not a panic or a wrap.
-                let samples = duration_ms
-                    .saturating_mul(AUDIO_SAMPLING_RATE)
-                    .saturating_div(1_000);
-                let frames = audio_frames_for_samples(samples);
-                usize::try_from(audio_tokens_for_frames(frames)).unwrap_or(usize::MAX)
-            }
+    /// An image whose dimensions were not declared.
+    pub fn image() -> Self {
+        MediaKind::Image {
+            width: None,
+            height: None,
         }
     }
 
-    /// Total sequence length this payload produces, framing included.
-    ///
-    /// This is the number charged against `--max-batch-tokens`, and — because it is exact rather
-    /// than a bound — also the `input_ids` length the backend will build.
-    pub fn sequence_tokens(&self) -> usize {
-        self.placeholder_tokens()
-            .saturating_add(MEDIA_WRAPPER_TOKENS)
+    /// An image whose dimensions were declared.
+    pub fn sized_image(width: u32, height: u32) -> Self {
+        MediaKind::Image {
+            width: Some(width),
+            height: Some(height),
+        }
     }
 
     /// `"image"` / `"audio"`, for error messages and metrics labels.
     pub fn as_str(&self) -> &'static str {
         match self {
-            MediaKind::Image => "image",
+            MediaKind::Image { .. } => "image",
             MediaKind::Audio { .. } => "audio",
         }
     }
@@ -180,9 +498,9 @@ impl MediaKind {
 
 /// A payload as the client *describes* it, before any of it is read.
 ///
-/// Deliberately byte-free: this is the only thing [`media_token_budget`] is allowed to see, which
-/// is what keeps "refuse a 100 MB upload on its declared size" from degrading into "refuse it
-/// after decoding 100 MB".
+/// Deliberately byte-free: this and a [`MediaGeometry`] are the only things
+/// [`media_token_budget`] is allowed to see, which is what keeps "refuse a 100 MB upload on its
+/// declared size" from degrading into "refuse it after decoding 100 MB".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaDeclaration {
     pub kind: MediaKind,
@@ -192,9 +510,18 @@ pub struct MediaDeclaration {
 }
 
 impl MediaDeclaration {
+    /// An image with no declared dimensions.
     pub fn image(declared_bytes: usize) -> Self {
         Self {
-            kind: MediaKind::Image,
+            kind: MediaKind::image(),
+            declared_bytes,
+        }
+    }
+
+    /// An image with declared dimensions.
+    pub fn sized_image(width: u32, height: u32, declared_bytes: usize) -> Self {
+        Self {
+            kind: MediaKind::sized_image(width, height),
             declared_bytes,
         }
     }
@@ -227,6 +554,12 @@ pub enum MediaBudgetError {
         declared_bytes: usize,
         limit: usize,
     },
+    #[error("media payload at index {index}: {source}")]
+    Geometry {
+        index: usize,
+        #[source]
+        source: MediaGeometryError,
+    },
     #[error(
         "media batch needs {needed} tokens, which exceeds `--max-batch-tokens` \
          ({max_batch_tokens})"
@@ -237,7 +570,7 @@ pub enum MediaBudgetError {
     },
 }
 
-/// Tokens a batch of declared media payloads will occupy.
+/// Tokens a batch of declared media payloads will occupy under `geometry`.
 ///
 /// Checks, in this order and *before* any payload is read:
 ///
@@ -245,13 +578,14 @@ pub enum MediaBudgetError {
 /// 2. it holds at most [`MAX_MEDIA_ITEMS_PER_REQUEST`] items;
 /// 3. no single payload declares more than `max_payload_bytes` — the cheap guard that stops a
 ///    100 MB upload at the door;
-/// 4. the summed sequence length fits in `max_batch_tokens`.
+/// 4. every declaration has a computable token count under `geometry`;
+/// 5. the summed sequence length fits in `max_batch_tokens`.
 ///
-/// Returns that summed length, i.e. what the batch costs against `max_batch_tokens`. For images
-/// it is exact by construction; for audio it is exact in the *declared* duration, which a backend
-/// must verify against the decoded payload.
+/// Returns that summed length, i.e. what the batch costs against `max_batch_tokens`. Exact in the
+/// *declared* dimensions and duration, which a backend must verify against the decoded payload.
 pub fn media_token_budget(
     declarations: &[MediaDeclaration],
+    geometry: &MediaGeometry,
     max_batch_tokens: usize,
     max_payload_bytes: usize,
 ) -> Result<usize, MediaBudgetError> {
@@ -279,8 +613,11 @@ pub fn media_token_budget(
 
     // Step 2: the token count, also from the declaration alone.
     let mut needed: usize = 0;
-    for declaration in declarations {
-        needed = needed.saturating_add(declaration.kind.sequence_tokens());
+    for (index, declaration) in declarations.iter().enumerate() {
+        let tokens = geometry
+            .sequence_tokens(&declaration.kind)
+            .map_err(|source| MediaBudgetError::Geometry { index, source })?;
+        needed = needed.saturating_add(tokens);
     }
 
     if needed > max_batch_tokens {
@@ -296,8 +633,9 @@ pub fn media_token_budget(
 /// One media payload on its way to a backend: still-encoded bytes, plus the token count already
 /// granted to it.
 ///
-/// Construct only through [`MediaItem::new`], which takes a [`MediaDeclaration`] — the bytes
-/// cannot be attached to a count that was not computed from a declaration first.
+/// Construct only through [`MediaItem::new`], which takes a [`MediaDeclaration`] and the same
+/// [`MediaGeometry`] the budget used — the bytes cannot be attached to a count that was not
+/// computed from a declaration first.
 #[derive(Debug, Clone)]
 pub struct MediaItem {
     pub kind: MediaKind,
@@ -306,22 +644,33 @@ pub struct MediaItem {
     /// Raw, **still-encoded** payload. Decoding happens inside the backend, never on the request
     /// path before the budget is checked.
     pub data: Vec<u8>,
-    /// Sequence length this item was *admitted* for, from [`MediaKind::sequence_tokens`].
+    /// Sequence length this item was *admitted* for, from [`MediaGeometry::sequence_tokens`].
     ///
-    /// For an image this is also the splice length, exactly. For audio it is the splice length
-    /// only if the payload really is as long as declared: a backend recomputes the count from the
-    /// decoded waveform and refuses anything longer than this.
+    /// Under [`MediaGeometry::OmniDeberta`] an image's splice length is exactly this. Everywhere
+    /// else — audio in both families, images under [`MediaGeometry::EmbeddingGemma2`] — it is the
+    /// splice length only if the payload really is shaped as declared: a backend recomputes the
+    /// count from the decoded payload and refuses anything that wants *more* than this.
     pub admitted_tokens: usize,
 }
 
 impl MediaItem {
-    pub fn new(declaration: MediaDeclaration, mime_type: String, data: Vec<u8>) -> Self {
-        Self {
+    /// Attach bytes to an already-budgeted declaration.
+    ///
+    /// Fails for exactly the reasons [`media_token_budget`] would have failed, so a caller that
+    /// budgeted first can treat the error as unreachable.
+    pub fn new(
+        declaration: MediaDeclaration,
+        geometry: &MediaGeometry,
+        mime_type: String,
+        data: Vec<u8>,
+    ) -> Result<Self, MediaGeometryError> {
+        let admitted_tokens = geometry.sequence_tokens(&declaration.kind)?;
+        Ok(Self {
             kind: declaration.kind,
             mime_type,
             data,
-            admitted_tokens: declaration.kind.sequence_tokens(),
-        }
+            admitted_tokens,
+        })
     }
 }
 
@@ -387,52 +736,253 @@ mod tests {
     const MAX_BATCH_TOKENS: usize = 2048;
     const MAX_BYTES: usize = DEFAULT_MAX_MEDIA_PAYLOAD_BYTES;
 
-    /// Layouts produced by running the real HF processor. These are the numbers the seam has to
+    /// The shipped OmniDeBERTa geometry.
+    const OMNI: MediaGeometry = MediaGeometry::OmniDeberta {
+        image_size: IMAGE_SIZE,
+        patch_size: PATCH_SIZE,
+    };
+
+    /// The shipped EmbeddingGemma 2 geometry.
+    const GEMMA: MediaGeometry = MediaGeometry::EmbeddingGemma2 {
+        patch_size: 16,
+        pooling_kernel_size: 3,
+        max_soft_tokens: 280,
+    };
+
+    /// Layouts produced by running the real HF processors. These are the numbers the seam has to
     /// reproduce exactly, not bound.
     mod measured {
-        /// One 256x256 image -> 261 ids:
+        /// OmniDeBERTa, one 256x256 image -> 261 ids:
         /// `[CLS] [EMBED] [IMG] [IMG_PATCH]*256 [/IMG] [SEP]`.
-        pub const IMAGE_IDS: usize = 261;
-        /// 2.00 s @ 16 kHz -> 55 ids:
+        pub const OMNI_IMAGE_IDS: usize = 261;
+        /// OmniDeBERTa, 2.00 s @ 16 kHz -> 55 ids:
         /// `[CLS] [EMBED] [AUD] [AUD_FRAME]*50 [/AUD] [SEP]`.
-        pub const AUDIO_2S_IDS: usize = 55;
-        /// 32000 samples -> 199 mel frames.
+        pub const OMNI_AUDIO_2S_IDS: usize = 55;
+        /// EmbeddingGemma 2, the 384x256 fixture -> 264 ids:
+        /// `<bos> <|image> <|image|>*260 <image|> <eos>`.
+        pub const GEMMA_IMAGE_IDS: usize = 264;
+        /// EmbeddingGemma 2, 2.00 s @ 16 kHz -> 54 ids:
+        /// `<bos> <|audio> <|audio|>*50 <audio|> <eos>`.
+        pub const GEMMA_AUDIO_2S_IDS: usize = 54;
+        /// 32000 samples -> 199 mel frames, for both families.
         pub const AUDIO_2S_FRAMES: u64 = 199;
     }
 
     // ---- exactness against the measured layouts ----------------------------------------------
 
     #[test]
-    fn one_image_is_exactly_261_ids() {
+    fn omnideberta_image_is_exactly_261_ids() {
         assert_eq!(IMAGE_PATCH_TOKENS, 256);
-        assert_eq!(MediaKind::Image.placeholder_tokens(), 256);
-        assert_eq!(MediaKind::Image.sequence_tokens(), measured::IMAGE_IDS);
+        assert_eq!(OMNI.image_placeholder_tokens(None, None), Ok(256));
+        assert_eq!(
+            OMNI.sequence_tokens(&MediaKind::image()),
+            Ok(measured::OMNI_IMAGE_IDS)
+        );
     }
 
     #[test]
-    fn two_seconds_of_audio_is_exactly_55_ids() {
+    fn omnideberta_audio_is_exactly_55_ids() {
         assert_eq!(
             audio_frames_for_samples(32_000),
             measured::AUDIO_2S_FRAMES,
             "32000 samples -> 199 frames"
         );
         assert_eq!(audio_tokens_for_frames(199), 50);
-        let kind = MediaKind::Audio { duration_ms: 2_000 };
-        assert_eq!(kind.placeholder_tokens(), 50);
-        assert_eq!(kind.sequence_tokens(), measured::AUDIO_2S_IDS);
+        assert_eq!(OMNI.audio_placeholder_tokens(2_000), 50);
+        assert_eq!(
+            OMNI.sequence_tokens(&MediaKind::Audio { duration_ms: 2_000 }),
+            Ok(measured::OMNI_AUDIO_2S_IDS)
+        );
     }
 
-    /// The patch count does not move with the upload's resolution: the processor resizes to a
-    /// fixed square first. This is what makes the image count exact rather than a bound.
+    /// The whole reason `MediaGeometry` exists: the fixture image costs a *different* number of
+    /// tokens under each model, and both numbers are measured.
     #[test]
-    fn image_tokens_do_not_depend_on_resolution() {
-        // Nothing in `MediaKind::Image` can carry a resolution, which is the point: there is no
-        // way to express a resolution-dependent image cost through this type.
+    fn the_same_image_costs_different_tokens_under_each_geometry() {
+        let fixture = MediaKind::sized_image(384, 256);
         assert_eq!(
-            MediaKind::Image.sequence_tokens(),
-            MediaKind::Image.sequence_tokens()
+            OMNI.sequence_tokens(&fixture),
+            Ok(measured::OMNI_IMAGE_IDS),
+            "fixed square: 256 patches + 5 framing"
         );
-        assert_eq!(IMAGE_PATCH_TOKENS, (IMAGE_SIZE / PATCH_SIZE).pow(2));
+        assert_eq!(
+            GEMMA.sequence_tokens(&fixture),
+            Ok(measured::GEMMA_IMAGE_IDS),
+            "aspect preserving: 260 soft tokens + 4 framing"
+        );
+    }
+
+    #[test]
+    fn gemma_audio_is_exactly_54_ids() {
+        assert_eq!(GEMMA.audio_placeholder_tokens(2_000), 50);
+        assert_eq!(
+            GEMMA.sequence_tokens(&MediaKind::Audio { duration_ms: 2_000 }),
+            Ok(measured::GEMMA_AUDIO_2S_IDS)
+        );
+    }
+
+    #[test]
+    fn the_wrapper_lengths_are_five_and_four() {
+        assert_eq!(OMNI.wrapper_tokens(), 5);
+        assert_eq!(GEMMA.wrapper_tokens(), 4);
+    }
+
+    // ---- the aspect-ratio-preserving sizing rule ---------------------------------------------
+
+    #[test]
+    fn the_fixture_resizes_to_624x960_and_260_soft_tokens() {
+        // PIL size is (w, h) = (384, 256); numpy/torch shape is (h, w) = (256, 384).
+        let (th, tw) = aspect_ratio_preserving_size(256, 384, 16, 2520, 3).unwrap();
+        assert_eq!((th, tw), (624, 960));
+        assert_eq!((th / 16, tw / 16), (39, 60));
+        assert_eq!(39 * 60, 2340);
+        assert_eq!(soft_tokens_for_grid(39, 60, 3), 260);
+        assert_eq!(
+            GEMMA.image_placeholder_tokens(Some(384), Some(256)),
+            Ok(260)
+        );
+    }
+
+    #[test]
+    fn a_square_image_uses_the_full_budget() {
+        let (th, tw) = aspect_ratio_preserving_size(512, 512, 16, 2520, 3).unwrap();
+        assert_eq!((th, tw), (768, 768));
+        assert_eq!(soft_tokens_for_grid(48, 48, 3), 256);
+        assert_eq!(
+            GEMMA.image_placeholder_tokens(Some(512), Some(512)),
+            Ok(256)
+        );
+    }
+
+    /// No shape may exceed the cap the pixel budget is derived from, which is what makes
+    /// `max_soft_tokens` a safe ceiling for the vision encoder's padded patch axis.
+    #[test]
+    fn no_shape_exceeds_max_soft_tokens() {
+        for w in [1u32, 7, 16, 48, 100, 384, 960, 4000, 10_000] {
+            for h in [1u32, 7, 16, 48, 100, 256, 624, 3000, 10_000] {
+                if let Ok(tokens) = GEMMA.image_placeholder_tokens(Some(w), Some(h)) {
+                    assert!(tokens <= 280, "{w}x{h} -> {tokens} soft tokens");
+                    assert!(tokens > 0, "{w}x{h} -> 0 soft tokens");
+                }
+            }
+        }
+        assert_eq!(GEMMA.max_patches(), Some(2520));
+        assert_eq!(OMNI.max_patches(), None);
+    }
+
+    /// Under the Gemma rule the count really does move with the shape, so budgeting it as a
+    /// constant would be wrong in both directions.
+    #[test]
+    fn gemma_image_tokens_move_with_shape() {
+        let tall = GEMMA
+            .image_placeholder_tokens(Some(256), Some(1024))
+            .unwrap();
+        let square = GEMMA
+            .image_placeholder_tokens(Some(512), Some(512))
+            .unwrap();
+        assert_ne!(tall, square);
+        assert!(GEMMA.image_tokens_depend_on_shape());
+        assert!(!OMNI.image_tokens_depend_on_shape());
+    }
+
+    /// The Gemma geometry cannot be budgeted without dimensions, and says so rather than guessing.
+    #[test]
+    fn gemma_refuses_an_undeclared_shape() {
+        assert_eq!(
+            GEMMA.image_placeholder_tokens(None, None),
+            Err(MediaGeometryError::DimensionsRequired)
+        );
+        assert_eq!(
+            GEMMA.image_placeholder_tokens(Some(384), None),
+            Err(MediaGeometryError::DimensionsRequired)
+        );
+        // OmniDeBERTa is indifferent: the count cannot depend on them.
+        assert_eq!(
+            OMNI.image_placeholder_tokens(None, None),
+            OMNI.image_placeholder_tokens(Some(4000), Some(3000))
+        );
+    }
+
+    #[test]
+    fn a_zero_dimension_is_refused() {
+        assert_eq!(
+            GEMMA.image_placeholder_tokens(Some(0), Some(10)),
+            Err(MediaGeometryError::DimensionsInvalid {
+                width: 0,
+                height: 10
+            })
+        );
+    }
+
+    /// The sizing rule is **total** at any sane geometry: no real shape, however extreme, fails.
+    ///
+    /// Worth asserting because it is not obvious. Both sides flooring to zero would need
+    /// `h/w < 1/max_soft_tokens` *and* `w/h < 1/max_soft_tokens`, which is unsatisfiable; and a
+    /// single zero side is rescued by the reference's own branch (1x100000 becomes 48x13440, a
+    /// 3x840 grid, exactly 280 soft tokens — the cap). So `ImageTooSmall` and `BudgetExceeded`
+    /// are unreachable from user input and exist only to catch a malformed `config.json`.
+    #[test]
+    fn the_sizing_rule_is_total_for_real_shapes() {
+        assert_eq!(
+            GEMMA.image_placeholder_tokens(Some(1), Some(100_000)),
+            Ok(280)
+        );
+        assert_eq!(
+            GEMMA.image_placeholder_tokens(Some(100_000), Some(1)),
+            Ok(280)
+        );
+        // 1x1 is *upscaled* to the budget (768x768, a 48x48 grid): the rule scales to a pixel
+        // budget, it does not fit inside a box.
+        assert_eq!(GEMMA.image_placeholder_tokens(Some(1), Some(1)), Ok(256));
+        for w in [1u32, 2, 3, 17, 48, 49, 383, 384, 1000, 65_535] {
+            for h in [1u32, 2, 3, 17, 48, 49, 255, 256, 1000, 65_535] {
+                let tokens = GEMMA
+                    .image_placeholder_tokens(Some(w), Some(h))
+                    .unwrap_or_else(|e| panic!("{w}x{h} refused: {e}"));
+                assert!((1..=280).contains(&tokens), "{w}x{h} -> {tokens}");
+            }
+        }
+    }
+
+    /// A `config.json` whose vision geometry is degenerate is refused rather than dividing by zero
+    /// or splicing into an empty patch grid. This is the only way the guard can fire.
+    #[test]
+    fn a_malformed_vision_geometry_is_refused() {
+        for broken in [
+            MediaGeometry::EmbeddingGemma2 {
+                patch_size: 0,
+                pooling_kernel_size: 3,
+                max_soft_tokens: 280,
+            },
+            MediaGeometry::EmbeddingGemma2 {
+                patch_size: 16,
+                pooling_kernel_size: 0,
+                max_soft_tokens: 280,
+            },
+            MediaGeometry::EmbeddingGemma2 {
+                patch_size: 16,
+                pooling_kernel_size: 3,
+                max_soft_tokens: 0,
+            },
+        ] {
+            let err = broken
+                .image_placeholder_tokens(Some(384), Some(256))
+                .expect_err("a degenerate geometry must not produce a token count");
+            assert!(
+                matches!(err, MediaGeometryError::ImageTooSmall { .. }),
+                "{broken:?} -> {err:?}"
+            );
+        }
+    }
+
+    /// A huge declaration cannot overflow: the sizing math is `f64` throughout.
+    #[test]
+    fn an_enormous_declaration_does_not_overflow() {
+        let result = GEMMA.image_placeholder_tokens(Some(u32::MAX), Some(u32::MAX));
+        // Whatever it decides, it must decide it without panicking, and within the cap.
+        if let Ok(tokens) = result {
+            assert!(tokens <= 280);
+        }
     }
 
     #[test]
@@ -451,7 +1001,7 @@ mod tests {
     fn audio_token_count_is_monotonic_in_duration() {
         let mut previous = 0usize;
         for ms in 0..5_000u64 {
-            let tokens = MediaKind::Audio { duration_ms: ms }.placeholder_tokens();
+            let tokens = GEMMA.audio_placeholder_tokens(ms);
             assert!(
                 tokens >= previous,
                 "{ms} ms regressed: {tokens} < {previous}"
@@ -465,10 +1015,14 @@ mod tests {
     #[test]
     fn very_short_audio_is_floored_not_zero() {
         assert_eq!(audio_frames_for_samples(0), 1);
-        assert_eq!(MediaKind::Audio { duration_ms: 0 }.placeholder_tokens(), 1);
+        assert_eq!(OMNI.audio_placeholder_tokens(0), 1);
         assert_eq!(
-            MediaKind::Audio { duration_ms: 0 }.sequence_tokens(),
-            1 + MEDIA_WRAPPER_TOKENS
+            OMNI.sequence_tokens(&MediaKind::Audio { duration_ms: 0 }),
+            Ok(1 + WRAPPER_TOKENS_WITH_EMBED)
+        );
+        assert_eq!(
+            GEMMA.sequence_tokens(&MediaKind::Audio { duration_ms: 0 }),
+            Ok(1 + WRAPPER_TOKENS_PLAIN)
         );
     }
 
@@ -477,7 +1031,7 @@ mod tests {
     #[test]
     fn an_empty_batch_is_refused() {
         assert_eq!(
-            media_token_budget(&[], MAX_BATCH_TOKENS, MAX_BYTES),
+            media_token_budget(&[], &OMNI, MAX_BATCH_TOKENS, MAX_BYTES),
             Err(MediaBudgetError::Empty)
         );
     }
@@ -487,10 +1041,20 @@ mod tests {
         assert_eq!(
             media_token_budget(
                 &[MediaDeclaration::image(4_096)],
+                &OMNI,
                 MAX_BATCH_TOKENS,
                 MAX_BYTES
             ),
-            Ok(measured::IMAGE_IDS)
+            Ok(measured::OMNI_IMAGE_IDS)
+        );
+        assert_eq!(
+            media_token_budget(
+                &[MediaDeclaration::sized_image(384, 256, 4_096)],
+                &GEMMA,
+                MAX_BATCH_TOKENS,
+                MAX_BYTES
+            ),
+            Ok(measured::GEMMA_IMAGE_IDS)
         );
     }
 
@@ -502,6 +1066,7 @@ mod tests {
                     MediaDeclaration::image(4_096),
                     MediaDeclaration::image(4_096)
                 ],
+                &OMNI,
                 MAX_BATCH_TOKENS,
                 MAX_BYTES
             ),
@@ -510,13 +1075,15 @@ mod tests {
     }
 
     /// The size gate fires on the declaration, before the token count is even reached — so an
-    /// oversized payload is refused on its size, not on its (possibly tiny) token cost.
+    /// oversized payload is refused on its size, not on its (possibly tiny) token cost, and not on
+    /// a missing dimension declaration.
     #[test]
     fn an_oversized_payload_is_refused_on_its_declared_size() {
         let huge = 100 * 1024 * 1024;
         assert_eq!(
             media_token_budget(
                 &[MediaDeclaration::image(huge)],
+                &GEMMA,
                 MAX_BATCH_TOKENS,
                 MAX_BYTES
             ),
@@ -532,6 +1099,7 @@ mod tests {
     fn the_payload_size_boundary_is_inclusive() {
         assert!(media_token_budget(
             &[MediaDeclaration::image(MAX_BYTES)],
+            &OMNI,
             MAX_BATCH_TOKENS,
             MAX_BYTES
         )
@@ -539,6 +1107,7 @@ mod tests {
         assert!(matches!(
             media_token_budget(
                 &[MediaDeclaration::image(MAX_BYTES + 1)],
+                &OMNI,
                 MAX_BATCH_TOKENS,
                 MAX_BYTES
             ),
@@ -546,14 +1115,34 @@ mod tests {
         ));
     }
 
+    /// A geometry failure is attributed to its position in the batch.
+    #[test]
+    fn an_unbudgetable_declaration_names_its_index() {
+        assert_eq!(
+            media_token_budget(
+                &[MediaDeclaration::image(4_096)],
+                &GEMMA,
+                MAX_BATCH_TOKENS,
+                MAX_BYTES
+            ),
+            Err(MediaBudgetError::Geometry {
+                index: 0,
+                source: MediaGeometryError::DimensionsRequired,
+            })
+        );
+    }
+
     /// Exactly at `max_batch_tokens` is admitted; one token over is not.
     #[test]
     fn the_token_budget_boundary_is_inclusive() {
         let image = MediaDeclaration::image(4_096);
-        let exact = measured::IMAGE_IDS;
-        assert_eq!(media_token_budget(&[image], exact, MAX_BYTES), Ok(exact));
+        let exact = measured::OMNI_IMAGE_IDS;
         assert_eq!(
-            media_token_budget(&[image], exact - 1, MAX_BYTES),
+            media_token_budget(&[image], &OMNI, exact, MAX_BYTES),
+            Ok(exact)
+        );
+        assert_eq!(
+            media_token_budget(&[image], &OMNI, exact - 1, MAX_BYTES),
             Err(MediaBudgetError::OverBudget {
                 needed: exact,
                 max_batch_tokens: exact - 1,
@@ -566,16 +1155,19 @@ mod tests {
     fn a_long_clip_is_refused_over_budget() {
         // 10 minutes: 600 s * 100 frames/s -> 59999 frames -> 15000 tokens.
         let long = MediaDeclaration::audio(600_000, 1_024);
-        let needed = long.kind.sequence_tokens();
+        let needed = OMNI.sequence_tokens(&long.kind).unwrap();
         assert_eq!(needed, 15_005);
         assert_eq!(
-            media_token_budget(&[long], 2_048, MAX_BYTES),
+            media_token_budget(&[long], &OMNI, 2_048, MAX_BYTES),
             Err(MediaBudgetError::OverBudget {
                 needed,
                 max_batch_tokens: 2_048,
             })
         );
-        assert_eq!(media_token_budget(&[long], 16_384, MAX_BYTES), Ok(needed));
+        assert_eq!(
+            media_token_budget(&[long], &OMNI, 16_384, MAX_BYTES),
+            Ok(needed)
+        );
     }
 
     /// A hostile duration saturates to `OverBudget` instead of wrapping or panicking.
@@ -583,7 +1175,7 @@ mod tests {
     fn an_absurd_duration_saturates_to_over_budget() {
         let absurd = MediaDeclaration::audio(u64::MAX, 1_024);
         assert!(matches!(
-            media_token_budget(&[absurd], MAX_BATCH_TOKENS, MAX_BYTES),
+            media_token_budget(&[absurd], &GEMMA, MAX_BATCH_TOKENS, MAX_BYTES),
             Err(MediaBudgetError::OverBudget { .. })
         ));
     }
@@ -594,21 +1186,36 @@ mod tests {
     fn a_batch_carries_the_admitted_lengths() {
         let item = MediaItem::new(
             MediaDeclaration::image(4_096),
+            &OMNI,
             "image/png".to_string(),
             vec![0u8; 8],
-        );
-        assert_eq!(item.admitted_tokens, measured::IMAGE_IDS);
+        )
+        .expect("budgetable");
+        assert_eq!(item.admitted_tokens, measured::OMNI_IMAGE_IDS);
 
         let batch = MediaBatch::from_items(vec![item]);
         assert_eq!(batch.len(), 1);
         assert!(!batch.is_empty());
         assert_eq!(
             batch.cumulative_seq_lengths,
-            vec![0, measured::IMAGE_IDS as u32]
+            vec![0, measured::OMNI_IMAGE_IDS as u32]
         );
-        assert_eq!(batch.token_budget, measured::IMAGE_IDS);
+        assert_eq!(batch.token_budget, measured::OMNI_IMAGE_IDS);
         assert_eq!(batch.pooled_indices, vec![0]);
         assert!(batch.raw_indices.is_empty());
+    }
+
+    /// `MediaItem` is admitted for exactly what the budget charged — the two cannot drift, because
+    /// they are the same call.
+    #[test]
+    fn an_item_is_admitted_for_what_the_budget_charged() {
+        let declaration = MediaDeclaration::sized_image(384, 256, 4_096);
+        let budget =
+            media_token_budget(&[declaration], &GEMMA, MAX_BATCH_TOKENS, MAX_BYTES).unwrap();
+        let item = MediaItem::new(declaration, &GEMMA, "image/png".to_string(), vec![0u8; 8])
+            .expect("budgetable");
+        assert_eq!(item.admitted_tokens, budget);
+        assert_eq!(budget, measured::GEMMA_IMAGE_IDS);
     }
 
     #[test]

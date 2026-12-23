@@ -1,39 +1,50 @@
-//! Media (image / audio) preprocessing for the OmniDeBERTa ONNX graphs.
+//! Media (image / audio) preprocessing for the two multimodal ONNX layouts the ORT backend
+//! serves: **OmniDeBERTa** and **EmbeddingGemma 2**.
 //!
-//! Three vendored, independently validated pieces plus the glue that turns a
+//! Vendored, independently validated preprocessors plus the glue that turns a
 //! [`text_embeddings_backend_core::MediaItem`] into the tensors the graphs want:
 //!
-//! * [`image`] — decode, fixed-square Lanczos3 resize, rescale, normalize -> `pixel_values`.
-//! * [`resize`] — the bit-exact torchvision `uint8` antialias kernel `image` resizes with.
-//! * [`audio`] — WAV decode and the log-mel front end -> `input_features` + `input_features_mask`.
+//! * [`image`] — OmniDeBERTa: decode, fixed-square Lanczos3 resize, rescale, normalize ->
+//!   `pixel_values` `[1, 3, 256, 256]`.
+//! * [`resize`] — the bit-exact PIL `uint8` antialias kernel [`image`] resizes with.
+//! * [`gemma2_image`] — EmbeddingGemma 2: decode, aspect-ratio-preserving bicubic resize,
+//!   rescale, patchify -> `pixel_values` `[1, 2520, 768]` + `pixel_position_ids` `[1, 2520, 2]`.
+//! * [`gemma2_resize`] — the bit-exact torchvision `uint8` antialias kernel [`gemma2_image`]
+//!   resizes with. **A different kernel**, not a parameterisation of [`resize`]; see its docs.
+//! * [`audio`] — WAV decode and the log-mel front end -> `input_features` +
+//!   `input_features_mask`. **Shared by both models, unchanged.** Verified: EmbeddingGemma 2's
+//!   `input_features` for the fixture clip are `(1, 199, 128)` with an identical mask, and this
+//!   Rust front end is closer to Gemma's own output (max 4.196e-4) than OmniDeBERTa's reference
+//!   HF extractor is (3.817e-3). Only the placeholder ids and the extra encoder session differ.
 //!
 //! # The placeholder run
 //!
-//! Neither graph takes media features alone. Both take `input_ids` / `attention_mask` as well,
-//! and splice the encoded features into a *placeholder run* of repeated tokens inside the graph.
-//! One 256x256 image is:
+//! No graph takes media features alone. All of them take `input_ids` / `attention_mask` as well,
+//! and splice the encoded features into a *placeholder run* of repeated tokens. The two families
+//! frame that run differently — OmniDeBERTa carries an `[EMBED]` marker and Gemma has no
+//! equivalent — so the same clip is 55 ids under one and 54 under the other:
 //!
 //! ```text
-//! [CLS] [EMBED] [IMG] [IMG_PATCH] x 256 [/IMG] [SEP]        -> 261 ids
+//! OmniDeBERTa, 256x256 image : [CLS] [EMBED] [IMG] [IMG_PATCH] x 256 [/IMG] [SEP]   -> 261 ids
+//! OmniDeBERTa, 2.00 s clip   : [CLS] [EMBED] [AUD] [AUD_FRAME] x  50 [/AUD] [SEP]   ->  55 ids
+//! Gemma 2,     384x256 image : <bos> <|image> <|image|> x 260 <image|> <eos>         -> 264 ids
+//! Gemma 2,     2.00 s clip   : <bos> <|audio> <|audio|> x  50 <audio|> <eos>         ->  54 ids
 //! ```
 //!
-//! and a 2.00 s 16 kHz clip is:
-//!
-//! ```text
-//! [CLS] [EMBED] [AUD] [AUD_FRAME] x 50 [/AUD] [SEP]         ->  55 ids
-//! ```
-//!
-//! with an all-ones attention mask. Both layouts were produced by running the real HF processor.
+//! with an all-ones attention mask. All four layouts were produced by running the real HF
+//! processors.
 //!
 //! # Why none of those ids is a literal
 //!
-//! The ids above (1, 128009, 128001, 128011, 128002, 2 and the audio equivalents) are correct for
-//! the 100M checkpoint and would quietly mis-splice the 170M/300M variants. [`MediaTokens`]
-//! resolves every one of them from the model directory — from `config.json`'s `*_token_id` fields
-//! and from `tokenizer_config.json`'s `model_specific_special_tokens` looked up in
-//! `tokenizer.json` — and refuses to start when the two sources disagree.
+//! The ids above are correct for the checkpoints they were measured on and would quietly
+//! mis-splice a sibling variant. [`MediaTokens`] resolves every one of them from the model
+//! directory — from `config.json`'s `*_token_id` fields and from `tokenizer_config.json`'s
+//! `model_specific_special_tokens` looked up in `tokenizer.json` — and refuses to start when the
+//! two sources disagree.
 
 pub mod audio;
+pub mod gemma2_image;
+pub mod gemma2_resize;
 pub mod image;
 pub mod resize;
 
@@ -41,13 +52,29 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Deserialize;
-use text_embeddings_backend_core::{BackendError, MediaItem, MediaKind};
+use text_embeddings_backend_core::{
+    BackendError, MediaGeometry, MediaItem, MediaKind, WRAPPER_TOKENS_PLAIN,
+    WRAPPER_TOKENS_WITH_EMBED,
+};
 
 use crate::Config;
 
 /// Special-token ids for the media placeholder runs, resolved from the model directory.
+///
+/// One variant per ONNX layout, because the framing differs: OmniDeBERTa wraps a media run in
+/// five tokens including an `[EMBED]` marker, EmbeddingGemma 2 in four with no such marker. A
+/// single struct with an optional `embed` field would make the framing length a consequence of
+/// whether a token happened to resolve, which is exactly the kind of coupling that returns a
+/// plausible vector from a mis-spliced prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MediaTokens {
+pub enum MediaTokens {
+    OmniDeberta(OmniDebertaTokens),
+    EmbeddingGemma2(Gemma2Tokens),
+}
+
+/// OmniDeBERTa's placeholder ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OmniDebertaTokens {
     /// `[CLS]` — `bos_token` / `bos_token_id`.
     pub bos: i64,
     /// `[SEP]` — `eos_token` / `eos_token_id`.
@@ -66,6 +93,31 @@ pub struct MediaTokens {
     pub eoa: i64,
     /// `[AUD_FRAME]` — one per audio token.
     pub audio_frame: i64,
+}
+
+/// EmbeddingGemma 2's placeholder ids.
+///
+/// There is no `[EMBED]` analogue in this vocabulary, which is why the framing is four tokens
+/// rather than five.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gemma2Tokens {
+    /// `<bos>` — `bos_token` / `text_config.bos_token_id`. Fixture: 2.
+    pub bos: i64,
+    /// `<eos>` — `eos_token` / `text_config.eos_token_id`. Fixture: 1.
+    pub eos: i64,
+    /// `<|image>` — `boi_token_id`. Fixture: 255999.
+    pub boi: i64,
+    /// `<image|>` — `eoi_token_id`. Fixture: 258882.
+    pub eoi: i64,
+    /// `<|image|>` — `image_token_id`, one per soft token. Fixture: 258880.
+    pub image: i64,
+    /// `<|audio>` — `boa_token_id`. Fixture: 256000.
+    pub boa: i64,
+    /// `<audio|>` — `eoa_token_index` (note: `_index`, not `_id`, in this checkpoint's
+    /// `config.json`). Fixture: 258883.
+    pub eoa: i64,
+    /// `<|audio|>` — `audio_token_id`, one per audio token. Fixture: 258881.
+    pub audio: i64,
 }
 
 /// `tokenizer_config.json`, as far as the media token names go.
@@ -126,73 +178,142 @@ impl Resolution {
     }
 }
 
+/// Resolves one named token against both sources.
+struct TokenResolver<'a> {
+    config: &'a Config,
+    tokenizer_ids: &'a HashMap<String, i64>,
+}
+
+impl TokenResolver<'_> {
+    fn resolve(&self, name: &str, from_config: Option<usize>) -> Result<i64, BackendError> {
+        let _ = self.config;
+        Resolution {
+            from_config: from_config.map(|v| v as i64),
+            from_tokenizer: self.tokenizer_ids.get(name).copied(),
+        }
+        .resolve(name)
+    }
+}
+
+/// `bos embed begin placeholder*n end eos` — five framing tokens.
+#[allow(clippy::too_many_arguments)]
+fn with_embed_marker(
+    bos: i64,
+    embed: i64,
+    begin: i64,
+    placeholder: i64,
+    end: i64,
+    eos: i64,
+    count: usize,
+) -> Vec<i64> {
+    let mut ids = Vec::with_capacity(count + WRAPPER_TOKENS_WITH_EMBED);
+    ids.push(bos);
+    ids.push(embed);
+    ids.push(begin);
+    ids.extend(std::iter::repeat_n(placeholder, count));
+    ids.push(end);
+    ids.push(eos);
+    ids
+}
+
+/// `bos begin placeholder*n end eos` — four framing tokens.
+fn plain(bos: i64, begin: i64, placeholder: i64, end: i64, eos: i64, count: usize) -> Vec<i64> {
+    let mut ids = Vec::with_capacity(count + WRAPPER_TOKENS_PLAIN);
+    ids.push(bos);
+    ids.push(begin);
+    ids.extend(std::iter::repeat_n(placeholder, count));
+    ids.push(end);
+    ids.push(eos);
+    ids
+}
+
 impl MediaTokens {
-    /// Resolve every placeholder token id from the model directory.
+    /// Resolve every placeholder token id from the model directory, for the layout `geometry`
+    /// names.
     ///
     /// Reads `config.json` (already parsed, passed in) and, when present, `tokenizer_config.json`
     /// plus `tokenizer.json`. Called once, only when a media graph was actually found, so a
     /// text-only model never pays for the `tokenizer.json` parse.
-    pub fn resolve(model_path: &Path, config: &Config) -> Result<Self, BackendError> {
+    ///
+    /// The geometry decides *which* tokens are required. OmniDeBERTa needs an `[EMBED]` marker and
+    /// EmbeddingGemma 2 has none, so asking for the union would make one of the two models fail to
+    /// start on a token its prompt never contains.
+    pub fn resolve(
+        model_path: &Path,
+        config: &Config,
+        geometry: &MediaGeometry,
+    ) -> Result<Self, BackendError> {
         let tokenizer_ids = Self::tokenizer_ids(model_path)?;
-        let tokenizer_id = |key: &str| tokenizer_ids.get(key).copied();
+        let resolver = TokenResolver {
+            config,
+            tokenizer_ids: &tokenizer_ids,
+        };
 
-        let bos = Resolution {
-            from_config: config.bos_token_id.map(|v| v as i64),
-            from_tokenizer: tokenizer_id("bos_token"),
+        match geometry {
+            MediaGeometry::OmniDeberta { .. } => Ok(MediaTokens::OmniDeberta(OmniDebertaTokens {
+                bos: resolver.resolve("bos_token", config.resolved_bos_token_id())?,
+                eos: resolver.resolve("eos_token", config.resolved_eos_token_id())?,
+                embed: resolver.resolve("embed_token", config.embed_token_id)?,
+                boi: resolver.resolve("boi_token", config.boi_token_id)?,
+                eoi: resolver.resolve("eoi_token", config.eoi_token_id)?,
+                image_patch: resolver.resolve("image_token", config.image_token_id)?,
+                boa: resolver.resolve("boa_token", config.boa_token_id)?,
+                eoa: resolver.resolve("eoa_token", config.resolved_eoa_token_id())?,
+                audio_frame: resolver.resolve("audio_token", config.audio_token_id)?,
+            })),
+            MediaGeometry::EmbeddingGemma2 { .. } => {
+                Ok(MediaTokens::EmbeddingGemma2(Gemma2Tokens {
+                    bos: resolver.resolve("bos_token", config.resolved_bos_token_id())?,
+                    eos: resolver.resolve("eos_token", config.resolved_eos_token_id())?,
+                    boi: resolver.resolve("boi_token", config.boi_token_id)?,
+                    eoi: resolver.resolve("eoi_token", config.eoi_token_id)?,
+                    image: resolver.resolve("image_token", config.image_token_id)?,
+                    boa: resolver.resolve("boa_token", config.boa_token_id)?,
+                    eoa: resolver.resolve("eoa_token", config.resolved_eoa_token_id())?,
+                    audio: resolver.resolve("audio_token", config.audio_token_id)?,
+                }))
+            }
         }
-        .resolve("bos_token")?;
-        let eos = Resolution {
-            from_config: config.eos_token_id.map(|v| v as i64),
-            from_tokenizer: tokenizer_id("eos_token"),
-        }
-        .resolve("eos_token")?;
-        let embed = Resolution {
-            from_config: config.embed_token_id.map(|v| v as i64),
-            from_tokenizer: tokenizer_id("embed_token"),
-        }
-        .resolve("embed_token")?;
-        let boi = Resolution {
-            from_config: config.boi_token_id.map(|v| v as i64),
-            from_tokenizer: tokenizer_id("boi_token"),
-        }
-        .resolve("boi_token")?;
-        let eoi = Resolution {
-            from_config: config.eoi_token_id.map(|v| v as i64),
-            from_tokenizer: tokenizer_id("eoi_token"),
-        }
-        .resolve("eoi_token")?;
-        let image_patch = Resolution {
-            from_config: config.image_token_id.map(|v| v as i64),
-            from_tokenizer: tokenizer_id("image_token"),
-        }
-        .resolve("image_token")?;
-        let boa = Resolution {
-            from_config: config.boa_token_id.map(|v| v as i64),
-            from_tokenizer: tokenizer_id("boa_token"),
-        }
-        .resolve("boa_token")?;
-        let eoa = Resolution {
-            from_config: config.eoa_token_id.map(|v| v as i64),
-            from_tokenizer: tokenizer_id("eoa_token"),
-        }
-        .resolve("eoa_token")?;
-        let audio_frame = Resolution {
-            from_config: config.audio_token_id.map(|v| v as i64),
-            from_tokenizer: tokenizer_id("audio_token"),
-        }
-        .resolve("audio_token")?;
+    }
 
-        Ok(Self {
-            bos,
-            eos,
-            embed,
-            boi,
-            eoi,
-            image_patch,
-            boa,
-            eoa,
-            audio_frame,
-        })
+    /// The framing-plus-placeholder id run for one image.
+    pub fn image_input_ids(&self, n_placeholders: usize) -> Vec<i64> {
+        match self {
+            // `[CLS] [EMBED] [IMG] [IMG_PATCH]*n [/IMG] [SEP]`.
+            MediaTokens::OmniDeberta(t) => with_embed_marker(
+                t.bos,
+                t.embed,
+                t.boi,
+                t.image_patch,
+                t.eoi,
+                t.eos,
+                n_placeholders,
+            ),
+            // `<bos> <|image> <|image|>*n <image|> <eos>`.
+            MediaTokens::EmbeddingGemma2(t) => {
+                plain(t.bos, t.boi, t.image, t.eoi, t.eos, n_placeholders)
+            }
+        }
+    }
+
+    /// The framing-plus-placeholder id run for one audio clip.
+    pub fn audio_input_ids(&self, n_placeholders: usize) -> Vec<i64> {
+        match self {
+            // `[CLS] [EMBED] [AUD] [AUD_FRAME]*n [/AUD] [SEP]`.
+            MediaTokens::OmniDeberta(t) => with_embed_marker(
+                t.bos,
+                t.embed,
+                t.boa,
+                t.audio_frame,
+                t.eoa,
+                t.eos,
+                n_placeholders,
+            ),
+            // `<bos> <|audio> <|audio|>*n <audio|> <eos>`.
+            MediaTokens::EmbeddingGemma2(t) => {
+                plain(t.bos, t.boa, t.audio, t.eoa, t.eos, n_placeholders)
+            }
+        }
     }
 
     /// Map `tokenizer_config.json` token *names* to ids, through `tokenizer.json`'s added tokens.
@@ -249,28 +370,6 @@ impl MediaTokens {
             .filter_map(|(key, token)| vocab.get(token).map(|&id| (key.to_string(), id)))
             .collect())
     }
-
-    /// `[CLS] [EMBED] [IMG] [IMG_PATCH]*n [/IMG] [SEP]`.
-    pub fn image_input_ids(&self, n_patches: usize) -> Vec<i64> {
-        self.media_input_ids(self.boi, self.image_patch, self.eoi, n_patches)
-    }
-
-    /// `[CLS] [EMBED] [AUD] [AUD_FRAME]*n [/AUD] [SEP]`.
-    pub fn audio_input_ids(&self, n_audio_tokens: usize) -> Vec<i64> {
-        self.media_input_ids(self.boa, self.audio_frame, self.eoa, n_audio_tokens)
-    }
-
-    fn media_input_ids(&self, begin: i64, placeholder: i64, end: i64, count: usize) -> Vec<i64> {
-        let mut ids =
-            Vec::with_capacity(count + text_embeddings_backend_core::MEDIA_WRAPPER_TOKENS);
-        ids.push(self.bos);
-        ids.push(self.embed);
-        ids.push(begin);
-        ids.extend(std::iter::repeat_n(placeholder, count));
-        ids.push(end);
-        ids.push(self.eos);
-        ids
-    }
 }
 
 /// `input_ids` / `attention_mask` / `pixel_values` for one image.
@@ -294,10 +393,27 @@ pub struct AudioInputs {
     pub n_frames: usize,
 }
 
-/// Decode one image payload into graph inputs.
+/// `input_ids` / `attention_mask` / `pixel_values` / `pixel_position_ids` for one
+/// EmbeddingGemma 2 image.
+#[derive(Debug)]
+pub struct Gemma2ImageInputs {
+    pub input_ids: Vec<i64>,
+    pub attention_mask: Vec<i64>,
+    /// `[1, max_patches, patch_size^2 * 3]` row-major, flattened. Padding rows are zero.
+    pub pixel_values: Vec<f32>,
+    /// `[1, max_patches, 2]` `(col, row)` pairs. Padding rows are `(-1, -1)`.
+    pub position_ids: Vec<i64>,
+    /// Padded patch count, the first non-batch dimension of both tensors above.
+    pub n_patches: usize,
+    /// Rows of `image_features` the vision encoder will emit, i.e. the placeholder-run length.
+    pub n_soft_tokens: usize,
+}
+
+/// Decode one OmniDeBERTa image payload into graph inputs.
 ///
-/// The sequence length is `IMAGE_PATCH_TOKENS + MEDIA_WRAPPER_TOKENS` whatever the upload's
-/// resolution, which is why it can be — and is — checked against the admitted count.
+/// The sequence length is `(image_size / patch_size)^2 + 5` whatever the upload's resolution —
+/// the processor resizes to a fixed square — which is why it can be, and is, checked for
+/// **equality** against the admitted count rather than merely for fitting inside it.
 pub fn prepare_image(item: &MediaItem, tokens: &MediaTokens) -> Result<ImageInputs, BackendError> {
     let pixel_values = image::preprocess_image(&item.data)
         .map_err(|e| BackendError::Inference(format!("Failed to preprocess the image: {e}")))?;
@@ -307,7 +423,7 @@ pub fn prepare_image(item: &MediaItem, tokens: &MediaTokens) -> Result<ImageInpu
     let attention_mask = vec![1_i64; input_ids.len()];
 
     if input_ids.len() != item.admitted_tokens {
-        // Unreachable while the admission constant and the processor agree; `OrtBackend::new`
+        // Unreachable while the admission geometry and the processor agree; `OrtBackend::new`
         // refuses to load a media session whose geometry would break that. Checked anyway: a
         // silent mismatch here is a wrong vector, not a crash.
         return Err(BackendError::Inference(format!(
@@ -321,6 +437,59 @@ pub fn prepare_image(item: &MediaItem, tokens: &MediaTokens) -> Result<ImageInpu
         input_ids,
         attention_mask,
         pixel_values,
+    })
+}
+
+/// Decode one EmbeddingGemma 2 image payload into vision-encoder inputs.
+///
+/// Unlike OmniDeBERTa, the soft-token count follows from the image's real shape, which may differ
+/// from the width and height the client declared and was charged for. The audio rule is reused
+/// verbatim: a payload that wants **more** tokens than were admitted is refused rather than served
+/// at a size that never passed `--max-batch-tokens`; one that wants fewer is served, the client
+/// having simply over-declared.
+pub fn prepare_gemma2_image(
+    item: &MediaItem,
+    tokens: &MediaTokens,
+    cfg: &gemma2_image::ImageConfig,
+) -> Result<Gemma2ImageInputs, BackendError> {
+    let prepared = gemma2_image::preprocess_image(&item.data, cfg)
+        .map_err(|e| BackendError::Inference(format!("Failed to preprocess the image: {e}")))?;
+
+    let input_ids = tokens.image_input_ids(prepared.n_soft_tokens);
+    let attention_mask = vec![1_i64; input_ids.len()];
+
+    if input_ids.len() > item.admitted_tokens {
+        let (declared_width, declared_height) = match item.kind {
+            MediaKind::Image { width, height } => (width, height),
+            MediaKind::Audio { .. } => (None, None),
+        };
+        return Err(BackendError::Inference(format!(
+            "the image payload decodes to {}x{}, which resizes to {}x{} — a {}x{} patch grid, {} \
+             patches padded to {}, {} soft tokens, {} ids — but it was admitted for {} on a \
+             declared size of {}x{}. Declare the real dimensions.",
+            prepared.source_width,
+            prepared.source_height,
+            prepared.resized_width,
+            prepared.resized_height,
+            prepared.grid_cols,
+            prepared.grid_rows,
+            prepared.n_real_patches,
+            prepared.n_patches,
+            prepared.n_soft_tokens,
+            input_ids.len(),
+            item.admitted_tokens,
+            declared_width.map_or_else(|| "?".to_string(), |v| v.to_string()),
+            declared_height.map_or_else(|| "?".to_string(), |v| v.to_string()),
+        )));
+    }
+
+    Ok(Gemma2ImageInputs {
+        input_ids,
+        attention_mask,
+        pixel_values: prepared.pixel_values,
+        position_ids: prepared.position_ids,
+        n_patches: prepared.n_patches,
+        n_soft_tokens: prepared.n_soft_tokens,
     })
 }
 
@@ -349,7 +518,7 @@ pub fn prepare_audio(item: &MediaItem, tokens: &MediaTokens) -> Result<AudioInpu
     if input_ids.len() > item.admitted_tokens {
         let declared = match item.kind {
             MediaKind::Audio { duration_ms } => duration_ms,
-            MediaKind::Image => 0,
+            MediaKind::Image { .. } => 0,
         };
         return Err(BackendError::Inference(format!(
             "the audio payload decodes to {} samples at {} Hz, which needs {} tokens, but it was \
@@ -373,11 +542,14 @@ pub fn prepare_audio(item: &MediaItem, tokens: &MediaTokens) -> Result<AudioInpu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use text_embeddings_backend_core::{MediaDeclaration, MEDIA_WRAPPER_TOKENS};
+    use crate::TextConfig;
+    use text_embeddings_backend_core::{
+        MediaDeclaration, WRAPPER_TOKENS_PLAIN, WRAPPER_TOKENS_WITH_EMBED,
+    };
 
-    /// The verified 100M layout, used as the expectation everywhere below. Written once, here,
-    /// as a *test* constant: nothing in the shipping path may contain these numbers.
-    const VERIFIED: MediaTokens = MediaTokens {
+    /// The verified OmniDeBERTa 100M layout. Written once, here, as a *test* constant: nothing in
+    /// the shipping path may contain these numbers.
+    const OMNI_IDS: MediaTokens = MediaTokens::OmniDeberta(OmniDebertaTokens {
         bos: 1,
         eos: 2,
         embed: 128_009,
@@ -387,11 +559,35 @@ mod tests {
         boa: 128_003,
         eoa: 128_004,
         audio_frame: 128_012,
+    });
+
+    /// The verified `google/embeddinggemma-2` layout, likewise a test-only constant.
+    const GEMMA_IDS: MediaTokens = MediaTokens::EmbeddingGemma2(Gemma2Tokens {
+        bos: 2,
+        eos: 1,
+        boi: 255_999,
+        eoi: 258_882,
+        image: 258_880,
+        boa: 256_000,
+        eoa: 258_883,
+        audio: 258_881,
+    });
+
+    const OMNI_GEOMETRY: MediaGeometry = MediaGeometry::OmniDeberta {
+        image_size: 256,
+        patch_size: 16,
+    };
+    const GEMMA_GEOMETRY: MediaGeometry = MediaGeometry::EmbeddingGemma2 {
+        patch_size: 16,
+        pooling_kernel_size: 3,
+        max_soft_tokens: 280,
     };
 
+    // ---- placeholder layouts ------------------------------------------------------------------
+
     #[test]
-    fn the_image_layout_is_261_ids() {
-        let ids = VERIFIED.image_input_ids(256);
+    fn the_omnideberta_image_layout_is_261_ids() {
+        let ids = OMNI_IDS.image_input_ids(256);
         assert_eq!(ids.len(), 261);
         assert_eq!(&ids[..3], &[1, 128_009, 128_001]);
         assert_eq!(&ids[259..], &[128_002, 2]);
@@ -399,21 +595,56 @@ mod tests {
     }
 
     #[test]
-    fn the_audio_layout_is_55_ids() {
-        let ids = VERIFIED.audio_input_ids(50);
+    fn the_omnideberta_audio_layout_is_55_ids() {
+        let ids = OMNI_IDS.audio_input_ids(50);
         assert_eq!(ids.len(), 55);
         assert_eq!(&ids[..3], &[1, 128_009, 128_003]);
         assert_eq!(&ids[53..], &[128_004, 2]);
         assert!(ids[3..53].iter().all(|&t| t == 128_012));
     }
 
+    /// The exact 264-id run the real `EmbeddingGemma2Processor` produces for the fixture image:
+    /// `[2] [255999] [258880]*260 [258882] [1]`.
     #[test]
-    fn the_wrapper_is_five_tokens_at_any_run_length() {
-        for n in [0usize, 1, 50, 256, 1_000] {
-            assert_eq!(VERIFIED.image_input_ids(n).len(), n + MEDIA_WRAPPER_TOKENS);
-            assert_eq!(VERIFIED.audio_input_ids(n).len(), n + MEDIA_WRAPPER_TOKENS);
+    fn the_gemma_image_layout_is_264_ids() {
+        let ids = GEMMA_IDS.image_input_ids(260);
+        assert_eq!(ids.len(), 264);
+        assert_eq!(&ids[..2], &[2, 255_999]);
+        assert_eq!(&ids[262..], &[258_882, 1]);
+        assert!(ids[2..262].iter().all(|&t| t == 258_880));
+    }
+
+    /// And the 54-id run for the fixture clip: `[2] [256000] [258881]*50 [258883] [1]`.
+    #[test]
+    fn the_gemma_audio_layout_is_54_ids() {
+        let ids = GEMMA_IDS.audio_input_ids(50);
+        assert_eq!(ids.len(), 54);
+        assert_eq!(&ids[..2], &[2, 256_000]);
+        assert_eq!(&ids[52..], &[258_883, 1]);
+        assert!(ids[2..52].iter().all(|&t| t == 258_881));
+    }
+
+    /// The framing length is a property of the layout, and matches what the budget charges.
+    #[test]
+    fn the_wrapper_length_matches_the_geometry_at_any_run_length() {
+        for n in [0usize, 1, 50, 256, 260, 1_000] {
+            assert_eq!(
+                OMNI_IDS.image_input_ids(n).len(),
+                n + OMNI_GEOMETRY.wrapper_tokens()
+            );
+            assert_eq!(
+                OMNI_IDS.audio_input_ids(n).len(),
+                n + WRAPPER_TOKENS_WITH_EMBED
+            );
+            assert_eq!(
+                GEMMA_IDS.image_input_ids(n).len(),
+                n + GEMMA_GEOMETRY.wrapper_tokens()
+            );
+            assert_eq!(GEMMA_IDS.audio_input_ids(n).len(), n + WRAPPER_TOKENS_PLAIN);
         }
     }
+
+    // ---- id resolution ------------------------------------------------------------------------
 
     /// Two sources that disagree is a start-up failure, not a preference order.
     #[test]
@@ -458,16 +689,21 @@ mod tests {
         ));
     }
 
-    /// Resolution reads the real files, with the real `model_specific_special_tokens` ->
-    /// `tokenizer.json` indirection, and lands on the verified ids.
-    #[test]
-    fn tokens_resolve_from_a_model_directory() {
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "tei-ort-media-tokens-{}-{:?}",
+            "tei-ort-media-tokens-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// Resolution reads the real files, with the real `model_specific_special_tokens` ->
+    /// `tokenizer.json` indirection, and lands on the verified OmniDeBERTa ids.
+    #[test]
+    fn omnideberta_tokens_resolve_from_a_model_directory() {
+        let dir = scratch_dir("omni");
 
         std::fs::write(
             dir.join("tokenizer_config.json"),
@@ -503,8 +739,9 @@ mod tests {
         .expect("write tokenizer.json");
 
         // Config carries no ids: the tokenizer is the only source here.
-        let resolved = MediaTokens::resolve(&dir, &Config::default()).expect("resolves");
-        assert_eq!(resolved, VERIFIED);
+        let resolved =
+            MediaTokens::resolve(&dir, &Config::default(), &OMNI_GEOMETRY).expect("resolves");
+        assert_eq!(resolved, OMNI_IDS);
 
         // And with config.json agreeing, it still resolves to the same thing.
         let config = Config {
@@ -520,8 +757,8 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            MediaTokens::resolve(&dir, &config).expect("resolves"),
-            VERIFIED
+            MediaTokens::resolve(&dir, &config, &OMNI_GEOMETRY).expect("resolves"),
+            OMNI_IDS
         );
 
         // One disagreement is enough to refuse.
@@ -530,16 +767,90 @@ mod tests {
             ..config
         };
         assert!(matches!(
-            MediaTokens::resolve(&dir, &clash),
+            MediaTokens::resolve(&dir, &clash, &OMNI_GEOMETRY),
             Err(BackendError::Start(_))
         ));
 
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A lying duration declaration is refused rather than served at an unadmitted size.
+    /// The Gemma layout resolves from the *same* machinery, including the two wrinkles this
+    /// checkpoint has: `bos`/`eos` live under `text_config`, and the end-of-audio id is spelled
+    /// `eoa_token_index` rather than `eoa_token_id`.
     #[test]
-    fn an_understated_audio_duration_is_refused() {
+    fn gemma_tokens_resolve_from_a_model_directory() {
+        let dir = scratch_dir("gemma");
+
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{
+                "bos_token": "<bos>",
+                "eos_token": "<eos>",
+                "model_specific_special_tokens": {
+                    "boi_token": "<|image>",
+                    "eoi_token": "<image|>",
+                    "image_token": "<|image|>",
+                    "boa_token": "<|audio>",
+                    "eoa_token": "<audio|>",
+                    "audio_token": "<|audio|>"
+                }
+            }"#,
+        )
+        .expect("write tokenizer_config.json");
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            r#"{"added_tokens": [
+                {"id": 1, "content": "<eos>"},
+                {"id": 2, "content": "<bos>"},
+                {"id": 255999, "content": "<|image>"},
+                {"id": 256000, "content": "<|audio>"},
+                {"id": 258880, "content": "<|image|>"},
+                {"id": 258881, "content": "<|audio|>"},
+                {"id": 258882, "content": "<image|>"},
+                {"id": 258883, "content": "<audio|>"}
+            ]}"#,
+        )
+        .expect("write tokenizer.json");
+
+        // Tokenizer alone.
+        assert_eq!(
+            MediaTokens::resolve(&dir, &Config::default(), &GEMMA_GEOMETRY).expect("resolves"),
+            GEMMA_IDS
+        );
+
+        // With `config.json` agreeing, through the nested and oddly-spelled fields.
+        let config = Config {
+            text_config: Some(TextConfig {
+                bos_token_id: Some(2),
+                eos_token_id: Some(1),
+                pad_token_id: Some(0),
+            }),
+            boi_token_id: Some(255_999),
+            eoi_token_id: Some(258_882),
+            image_token_id: Some(258_880),
+            boa_token_id: Some(256_000),
+            eoa_token_index: Some(258_883),
+            audio_token_id: Some(258_881),
+            ..Config::default()
+        };
+        assert_eq!(
+            MediaTokens::resolve(&dir, &config, &GEMMA_GEOMETRY).expect("resolves"),
+            GEMMA_IDS
+        );
+
+        // The Gemma layout must NOT require an `[EMBED]` marker: this checkpoint has none, and
+        // demanding one would make the model fail to start on a token its prompt never contains.
+        assert!(
+            MediaTokens::resolve(&dir, &config, &OMNI_GEOMETRY).is_err(),
+            "the OmniDeBERTa layout needs an embed_token that this directory does not have"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- admission re-checks at use -------------------------------------------------------------
+
+    fn wav_bytes(n_samples: usize) -> Vec<u8> {
         let mut bytes = Vec::new();
         {
             let spec = hound::WavSpec {
@@ -550,19 +861,27 @@ mod tests {
             };
             let cursor = std::io::Cursor::new(&mut bytes);
             let mut writer = hound::WavWriter::new(cursor, spec).expect("writer");
-            // 2 s of silence declared as 100 ms.
-            for _ in 0..32_000 {
+            for _ in 0..n_samples {
                 writer.write_sample(0i16).expect("write");
             }
             writer.finalize().expect("finalize");
         }
+        bytes
+    }
+
+    /// A lying duration declaration is refused rather than served at an unadmitted size.
+    #[test]
+    fn an_understated_audio_duration_is_refused() {
+        let bytes = wav_bytes(32_000);
 
         let honest = MediaItem::new(
             MediaDeclaration::audio(2_000, bytes.len()),
+            &OMNI_GEOMETRY,
             "audio/wav".to_string(),
             bytes.clone(),
-        );
-        let prepared = prepare_audio(&honest, &VERIFIED).expect("honest declaration is served");
+        )
+        .expect("budgetable");
+        let prepared = prepare_audio(&honest, &OMNI_IDS).expect("honest declaration is served");
         assert_eq!(prepared.input_ids.len(), 55);
         assert_eq!(prepared.n_frames, 199);
         assert_eq!(prepared.features.len(), 199 * audio::FEATURE_SIZE);
@@ -570,38 +889,147 @@ mod tests {
 
         let liar = MediaItem::new(
             MediaDeclaration::audio(100, bytes.len()),
+            &OMNI_GEOMETRY,
             "audio/wav".to_string(),
             bytes,
-        );
-        let err = prepare_audio(&liar, &VERIFIED).expect_err("understated duration is refused");
+        )
+        .expect("budgetable");
+        let err = prepare_audio(&liar, &OMNI_IDS).expect_err("understated duration is refused");
         assert!(matches!(err, BackendError::Inference(_)), "{err}");
         assert!(err.to_string().contains("admitted for"), "{err}");
+    }
+
+    /// The same clip under the Gemma layout: identical features, one id shorter.
+    #[test]
+    fn the_same_clip_is_54_ids_under_the_gemma_layout() {
+        let bytes = wav_bytes(32_000);
+        let item = MediaItem::new(
+            MediaDeclaration::audio(2_000, bytes.len()),
+            &GEMMA_GEOMETRY,
+            "audio/wav".to_string(),
+            bytes,
+        )
+        .expect("budgetable");
+        let prepared = prepare_audio(&item, &GEMMA_IDS).expect("served");
+        assert_eq!(prepared.input_ids.len(), 54);
+        assert_eq!(prepared.n_frames, 199);
+        assert_eq!(prepared.features.len(), 199 * audio::FEATURE_SIZE);
+        assert_eq!(item.admitted_tokens, 54);
     }
 
     /// Over-declaring is fine — the client simply paid for more than it used.
     #[test]
     fn an_overstated_audio_duration_is_served() {
-        let mut bytes = Vec::new();
-        {
-            let spec = hound::WavSpec {
-                channels: 1,
-                sample_rate: 16_000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            };
-            let cursor = std::io::Cursor::new(&mut bytes);
-            let mut writer = hound::WavWriter::new(cursor, spec).expect("writer");
-            for _ in 0..16_000 {
-                writer.write_sample(0i16).expect("write");
-            }
-            writer.finalize().expect("finalize");
-        }
+        let bytes = wav_bytes(16_000);
         let item = MediaItem::new(
             MediaDeclaration::audio(5_000, bytes.len()),
+            &OMNI_GEOMETRY,
             "audio/wav".to_string(),
             bytes,
-        );
-        let prepared = prepare_audio(&item, &VERIFIED).expect("served");
+        )
+        .expect("budgetable");
+        let prepared = prepare_audio(&item, &OMNI_IDS).expect("served");
         assert!(prepared.input_ids.len() < item.admitted_tokens);
+    }
+
+    /// A 256x256 PNG encoded in memory, so the image paths can be exercised without a fixture.
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        // `image` names the sibling module here, so the crate needs its absolute path.
+        let mut buffer = ::image::RgbImage::new(width, height);
+        for (x, y, pixel) in buffer.enumerate_pixels_mut() {
+            *pixel = ::image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]);
+        }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        ::image::DynamicImage::ImageRgb8(buffer)
+            .write_to(&mut bytes, ::image::ImageFormat::Png)
+            .expect("encode png");
+        bytes.into_inner()
+    }
+
+    /// An image declared smaller than it is wants more soft tokens than it was admitted for, and
+    /// is refused — the image analogue of the understated audio duration, and the reason the
+    /// Gemma budget can stay exact without trusting the client.
+    #[test]
+    fn an_understated_image_size_is_refused() {
+        let bytes = png_bytes(384, 256);
+        let cfg = gemma2_image::ImageConfig::default();
+
+        let honest = MediaItem::new(
+            MediaDeclaration::sized_image(384, 256, bytes.len()),
+            &GEMMA_GEOMETRY,
+            "image/png".to_string(),
+            bytes.clone(),
+        )
+        .expect("budgetable");
+        let prepared =
+            prepare_gemma2_image(&honest, &GEMMA_IDS, &cfg).expect("honest declaration is served");
+        assert_eq!(prepared.n_soft_tokens, 260);
+        assert_eq!(prepared.input_ids.len(), 264);
+        assert_eq!(honest.admitted_tokens, 264);
+        assert_eq!(prepared.n_patches, 2520);
+        assert_eq!(prepared.pixel_values.len(), 2520 * 768);
+        assert_eq!(prepared.position_ids.len(), 2520 * 2);
+
+        // Declared square (256 soft tokens, 260 ids) but really 384x256 (260 soft tokens, 264).
+        let liar = MediaItem::new(
+            MediaDeclaration::sized_image(512, 512, bytes.len()),
+            &GEMMA_GEOMETRY,
+            "image/png".to_string(),
+            bytes,
+        )
+        .expect("budgetable");
+        assert_eq!(liar.admitted_tokens, 260);
+        let err =
+            prepare_gemma2_image(&liar, &GEMMA_IDS, &cfg).expect_err("understated size is refused");
+        assert!(matches!(err, BackendError::Inference(_)), "{err}");
+        assert!(err.to_string().contains("admitted for 260"), "{err}");
+        assert!(err.to_string().contains("384x256"), "{err}");
+    }
+
+    /// Over-declaring an image is served, exactly like over-declaring a duration.
+    #[test]
+    fn an_overstated_image_size_is_served() {
+        let bytes = png_bytes(384, 256);
+        let item = MediaItem::new(
+            // A 1x100000 declaration costs the full 280-token cap.
+            MediaDeclaration::sized_image(1, 100_000, bytes.len()),
+            &GEMMA_GEOMETRY,
+            "image/png".to_string(),
+            bytes,
+        )
+        .expect("budgetable");
+        assert_eq!(item.admitted_tokens, 284);
+        let prepared =
+            prepare_gemma2_image(&item, &GEMMA_IDS, &gemma2_image::ImageConfig::default())
+                .expect("served");
+        assert!(prepared.input_ids.len() < item.admitted_tokens);
+        assert_eq!(prepared.n_soft_tokens, 260);
+    }
+
+    /// The OmniDeBERTa image path ignores the declaration entirely, because its count cannot
+    /// depend on it — the same payload declared at two different sizes produces the same run.
+    #[test]
+    fn the_omnideberta_image_path_ignores_the_declaration() {
+        let bytes = png_bytes(123, 456);
+        let a = MediaItem::new(
+            MediaDeclaration::image(bytes.len()),
+            &OMNI_GEOMETRY,
+            "image/png".to_string(),
+            bytes.clone(),
+        )
+        .expect("budgetable");
+        let b = MediaItem::new(
+            MediaDeclaration::sized_image(4_000, 3_000, bytes.len()),
+            &OMNI_GEOMETRY,
+            "image/png".to_string(),
+            bytes,
+        )
+        .expect("budgetable");
+        assert_eq!(a.admitted_tokens, b.admitted_tokens);
+        let pa = prepare_image(&a, &OMNI_IDS).expect("served");
+        let pb = prepare_image(&b, &OMNI_IDS).expect("served");
+        assert_eq!(pa.input_ids.len(), 261);
+        assert_eq!(pa.input_ids, pb.input_ids);
+        assert_eq!(pa.pixel_values.len(), 3 * 256 * 256);
     }
 }
