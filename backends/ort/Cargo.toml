@@ -8,12 +8,21 @@ homepage.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 nohash-hasher = { workspace = true }
-ndarray = "0.16.1"
+ndarray = "0.17"
 num_cpus = { workspace = true }
-ort = { version = "2.0.0-rc.10", default-features = false, features = ["std", "download-binaries", "half", "onednn", "ndarray"] }
-ort-sys = { version = "=2.0.0-rc.10", default-features = false }  # https://github.com/pykeio/ort/issues/399
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "half", "ndarray", "tracing"] }
+ort-sys = { version = "=2.0.0-rc.15", default-features = false, features = ["tls-rustls"] }  # https://github.com/pykeio/ort/issues/399
 text-embeddings-backend-core = { path = "../core" }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[features]
+default = []
+# Register the CUDA execution provider. Pulls the `cuda13,tensorrt,nvrtx` ONNX Runtime
+# prebuilt, which needs CUDA 13 and cuDNN 9 runtimes on the loader path: the provider library
+# links CUDA directly and `dlopen`s cuDNN on first use.
+# `copy-dylibs` links the prebuilt's `libonnxruntime_providers_*.so` next to the built binary;
+# ONNX Runtime dlopens them from there, so without it the CUDA EP can never be registered.
+cuda = ["ort/cuda", "ort/copy-dylibs"]

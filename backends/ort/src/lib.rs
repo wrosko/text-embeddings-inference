@@ -2,10 +2,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::{Div, Mul};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use ndarray::{s, Axis};
 use nohash_hasher::BuildNoHashHasher;
+use ort::environment::Environment;
+use ort::logging::LogLevel;
 use ort::session::{builder::GraphOptimizationLevel, Session, SessionInputValue};
 use serde::Deserialize;
 
@@ -17,6 +19,39 @@ use text_embeddings_backend_core::{
 mod tests;
 
 const TOKEN_EMBEDDING_OUTPUTS: [&str; 2] = ["last_hidden_state", "token_embeddings"];
+
+/// The process-wide ONNX Runtime environment.
+///
+/// `Session::builder` needs an explicit `Environment`, and ONNX Runtime allows exactly one per
+/// process, so it is built once on first use and shared by every backend instance.
+fn ort_environment() -> Result<&'static Environment, BackendError> {
+    static ENVIRONMENT: OnceLock<Result<Environment, String>> = OnceLock::new();
+
+    ENVIRONMENT
+        .get_or_init(|| {
+            let environment = ort::init()
+                .with_name("text-embeddings-inference")
+                .build()
+                .map_err(|e| e.to_string())?;
+            // ONNX Runtime's own log is forwarded to `tracing`, but `ort` opens the environment at
+            // `Verbose`, which buries everything else under per-allocation chatter. Clamp it to
+            // warnings unless `ORT_LOG` asks for more.
+            environment.set_log_level(match std::env::var("ORT_LOG").as_deref() {
+                Ok("fatal") => LogLevel::Fatal,
+                Ok("error") => LogLevel::Error,
+                Ok("info") => LogLevel::Info,
+                Ok("verbose") => LogLevel::Verbose,
+                _ => LogLevel::Warning,
+            });
+            Ok(environment)
+        })
+        .as_ref()
+        .map_err(|e| {
+            BackendError::Start(format!(
+                "Failed to initialize the ONNX Runtime environment: {e}"
+            ))
+        })
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
@@ -166,22 +201,70 @@ impl OrtBackend {
             }
         };
 
-        let session = Session::builder()
+        let mut builder = Session::builder(ort_environment()?)
             .s()?
             .with_intra_threads(num_cpus::get())
             .s()?
             .with_optimization_level(GraphOptimizationLevel::Level3)
-            .s()?
-            .commit_from_file(onnx_path)
             .s()?;
+
+        // Opt-in GPU execution.
+        //
+        // ONNX Runtime's default on a failed execution provider registration is to log and carry
+        // on with CPU, which makes "I asked for CUDA" worthless as evidence: the server reaches
+        // Ready and returns correct vectors while holding zero VRAM. `error_on_failure` turns that
+        // into a propagated `Err`, so a build that explicitly enabled the `cuda` feature refuses to
+        // start rather than silently serving CPU results. Set `ORT_CUDA_REQUIRED=0` to opt back
+        // into the silent CPU fallback.
+        #[cfg(feature = "cuda")]
+        {
+            let device_id: i32 = std::env::var("ORT_CUDA_DEVICE_ID")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let required = !matches!(
+                std::env::var("ORT_CUDA_REQUIRED").as_deref(),
+                Ok("0") | Ok("false") | Ok("no")
+            );
+
+            let cuda = ort::ep::CUDA::default().with_device_id(device_id).build();
+            let cuda = if required {
+                cuda.error_on_failure()
+            } else {
+                cuda.fail_silently()
+            };
+
+            builder = builder.with_execution_providers([cuda]).map_err(|e| {
+                BackendError::Start(format!(
+                    "Failed to register the ONNX Runtime CUDA execution provider on device \
+                     {device_id}: {e}. Check that the CUDA 13 and cuDNN 9 runtime libraries are on \
+                     the loader path. Set `ORT_CUDA_REQUIRED=0` to fall back to CPU instead."
+                ))
+            })?;
+
+            if required {
+                // Only provable in this branch: with `fail_silently` an `Ok` here says nothing
+                // about whether the provider actually registered.
+                tracing::info!(
+                    "Registered the ONNX Runtime CUDA execution provider on device {device_id}"
+                );
+            } else {
+                tracing::warn!(
+                    "`ORT_CUDA_REQUIRED=0`: a failed CUDA execution provider registration will \
+                     fall back to CPU. Check the `ort::ep` log to see whether it registered."
+                );
+            }
+        }
+
+        let session = builder.commit_from_file(onnx_path).s()?;
 
         let mut token_type_ids = false;
         let mut token_type_ids_key = String::from("token_type_ids");
         let mut position_ids = false;
         let mut past_key_values = false;
 
-        for input in &session.inputs {
-            match input.name.as_str() {
+        for input in session.inputs() {
+            match input.name() {
                 "token_type_ids" | "input_type" => {
                     token_type_ids = true;
                     token_type_ids_key = String::from("token_type_ids");
@@ -443,9 +526,9 @@ impl Backend for OrtBackend {
         self.session
             .lock()
             .unwrap()
-            .outputs
+            .outputs()
             .iter()
-            .any(|output| TOKEN_EMBEDDING_OUTPUTS.contains(&output.name.as_str()))
+            .any(|output| TOKEN_EMBEDDING_OUTPUTS.contains(&output.name()))
     }
 
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError> {
@@ -726,7 +809,7 @@ pub trait WrapErr<O> {
     fn e(self) -> Result<O, BackendError>;
 }
 
-impl<O> WrapErr<O> for Result<O, ort::Error> {
+impl<O, R> WrapErr<O> for Result<O, ort::Error<R>> {
     fn s(self) -> Result<O, BackendError> {
         self.map_err(|e| BackendError::Start(e.to_string()))
     }
