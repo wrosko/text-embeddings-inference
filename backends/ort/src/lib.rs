@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::{Div, Mul};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use ndarray::{s, Axis};
@@ -130,6 +130,53 @@ fn commit_session(onnx_path: &Path, label: &str) -> Result<Session, BackendError
     let _ = label;
 
     builder.commit_from_file(onnx_path).s()
+}
+
+/// Which precision variant of a graph to load.
+///
+/// ONNX Runtime takes the precision from the **file**, not from a session option: a repository
+/// ships `vision_model.onnx` and `vision_model_fp16.onnx` side by side and the dtype flag picks
+/// between them. Both of the repositories this backend serves export their fp16 variants with
+/// `float32` graph *inputs and outputs* — the cast to half happens inside the graph — so nothing
+/// about feeding or reading a session changes with this. Only the file does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Precision {
+    Float32,
+    Float16,
+}
+
+impl Precision {
+    /// The filename suffix this precision's export carries, before `.onnx`.
+    fn suffix(self) -> &'static str {
+        match self {
+            Precision::Float32 => "",
+            Precision::Float16 => "_fp16",
+        }
+    }
+}
+
+/// Resolve the file for one graph, preferring this precision's variant.
+///
+/// `None` means the directory ships neither variant, which is how media discovery concludes a
+/// modality simply is not exported. A requested fp16 variant that is missing while the fp32 one
+/// is there falls back with a warning rather than refusing to start: a repository is allowed to
+/// quantize some components and not others, and half of a model served at the wrong precision is
+/// still better diagnosed from a log line than from a failed start-up.
+fn resolve_graph(dir: &Path, stem: &str, precision: Precision, label: &str) -> Option<PathBuf> {
+    let preferred = dir.join(format!("{stem}{}.onnx", precision.suffix()));
+    if preferred.exists() {
+        return Some(preferred);
+    }
+    let fallback = dir.join(format!("{stem}.onnx"));
+    if precision != Precision::Float32 && fallback.exists() {
+        tracing::warn!(
+            "no {} next to the {label} graph; falling back to the float32 export at {}",
+            preferred.display(),
+            fallback.display()
+        );
+        return Some(fallback);
+    }
+    None
 }
 
 /// Fail start-up unless `session` declares every one of `required` as an input.
@@ -485,10 +532,14 @@ impl OrtBackend {
         dtype: String,
         model_type: ModelType,
     ) -> Result<Self, BackendError> {
-        if dtype != "float32" {
-            return Err(BackendError::Start(format!(
-                "Dtype {dtype} is not supported for `ort`, only float32."
-            )));
+        let precision = match dtype.as_str() {
+            "float32" => Precision::Float32,
+            "float16" => Precision::Float16,
+            other => {
+                return Err(BackendError::Start(format!(
+                    "Dtype {other} is not supported for `ort`, only float32 and float16."
+                )));
+            }
         };
 
         let pool = match model_type {
@@ -503,13 +554,14 @@ impl OrtBackend {
             },
         };
 
-        let onnx_path = {
-            let default_path = model_path.join("model.onnx");
-            match default_path.exists() {
-                true => default_path,
-                false => model_path.join("onnx/model.onnx"),
-            }
-        };
+        // The text graph sits either at the model root or under `onnx/`. Each location is asked
+        // for this precision's variant first; the fp32 name is the fallback within each, so a
+        // directory that ships `onnx/model_fp16.onnx` is not beaten by a root `model.onnx`.
+        let onnx_path = resolve_graph(model_path, "model", precision, "text")
+            .or_else(|| resolve_graph(&model_path.join("onnx"), "model", precision, "text"))
+            // Keep the pre-existing "not found" behaviour: `commit_from_file` reports the missing
+            // path, which is a better message than anything invented here.
+            .unwrap_or_else(|| model_path.join("onnx/model.onnx"));
 
         let config: Config = {
             let content = std::fs::read_to_string(model_path.join("config.json"))
@@ -641,10 +693,10 @@ impl OrtBackend {
         };
 
         let media_graphs = if chained {
-            let vision_path = graph_dir.join("vision_encoder.onnx");
-            let audio_path = graph_dir.join("audio_encoder.onnx");
+            let vision_path = resolve_graph(graph_dir, "vision_encoder", precision, "vision");
+            let audio_path = resolve_graph(graph_dir, "audio_encoder", precision, "audio");
 
-            let vision = if vision_path.exists() {
+            let vision = if let Some(vision_path) = vision_path {
                 tracing::info!("Found a vision encoder at {}", vision_path.display());
                 let encoder = commit_session(&vision_path, "vision")?;
                 require_inputs(&encoder, "vision", &["pixel_values", "pixel_position_ids"])?;
@@ -655,7 +707,7 @@ impl OrtBackend {
                 None
             };
 
-            let audio = if audio_path.exists() {
+            let audio = if let Some(audio_path) = audio_path {
                 tracing::info!("Found an audio encoder at {}", audio_path.display());
                 let encoder = commit_session(&audio_path, "audio")?;
                 require_inputs(
@@ -689,10 +741,10 @@ impl OrtBackend {
                 ),
             }
         } else {
-            let vision_path = graph_dir.join("vision_model.onnx");
-            let audio_path = graph_dir.join("audio_model.onnx");
+            let vision_path = resolve_graph(graph_dir, "vision_model", precision, "vision");
+            let audio_path = resolve_graph(graph_dir, "audio_model", precision, "audio");
 
-            let vision = if vision_path.exists() {
+            let vision = if let Some(vision_path) = vision_path {
                 tracing::info!("Found a vision graph at {}", vision_path.display());
                 let graph = commit_session(&vision_path, "vision")?;
                 // A self-contained media graph takes the prompt itself, which is precisely what
@@ -703,7 +755,7 @@ impl OrtBackend {
                 None
             };
 
-            let audio = if audio_path.exists() {
+            let audio = if let Some(audio_path) = audio_path {
                 tracing::info!("Found an audio graph at {}", audio_path.display());
                 let graph = commit_session(&audio_path, "audio")?;
                 require_inputs(
