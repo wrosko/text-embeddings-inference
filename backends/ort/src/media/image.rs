@@ -39,6 +39,7 @@
 
 use std::fmt;
 
+use super::decode::{self, DecodeError};
 use super::resize;
 
 /// Target edge length (`size.height` == `size.width`).
@@ -58,12 +59,18 @@ pub const RESCALE_FACTOR: f64 = 0.00392156862745098;
 #[derive(Debug)]
 pub enum ImageError {
     Decode(image::ImageError),
+    /// The payload's header is readable and describes an image outside the decode limits. Split
+    /// from `Decode` because the two are different answers to the client: `Decode` means "these
+    /// bytes are not an image", this means "this image is too large to decode", and only the
+    /// second one has an action attached to it.
+    Limit(text_embeddings_backend_core::MediaDecodeError),
 }
 
 impl fmt::Display for ImageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ImageError::Decode(e) => write!(f, "image decode failed: {e}"),
+            ImageError::Limit(e) => write!(f, "{e}"),
         }
     }
 }
@@ -73,6 +80,15 @@ impl std::error::Error for ImageError {}
 impl From<image::ImageError> for ImageError {
     fn from(e: image::ImageError) -> Self {
         ImageError::Decode(e)
+    }
+}
+
+impl From<DecodeError> for ImageError {
+    fn from(e: DecodeError) -> Self {
+        match e {
+            DecodeError::Decode(e) => ImageError::Decode(e),
+            DecodeError::Limit(e) => ImageError::Limit(e),
+        }
     }
 }
 
@@ -96,7 +112,11 @@ fn normalize_lut(mean: f64, std: f64) -> [f32; 256] {
 /// (`196608` elements). This is `pixel_values[0]`.
 pub fn preprocess_image(bytes: &[u8]) -> Result<Vec<f32>, ImageError> {
     // do_convert_rgb: true — drops alpha / expands grayscale, matching PIL's .convert("RGB").
-    let img = image::load_from_memory(bytes)?.to_rgb8();
+    //
+    // `super::decode::decode_rgb8` is `image::load_from_memory(bytes)?.to_rgb8()` with the decode
+    // limits applied to the header first; see that module for why the header check, and not the
+    // decoder's own `max_alloc`, is what actually bounds this path.
+    let img = decode::decode_rgb8(bytes)?;
     let (w, h) = (img.width() as usize, img.height() as usize);
     let src = img.into_raw();
 

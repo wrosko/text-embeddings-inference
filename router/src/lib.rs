@@ -26,7 +26,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use text_embeddings_backend::{DType, OtlpProtocol, Pool};
+use text_embeddings_backend::{BackendError, DType, OtlpProtocol, Pool};
 use text_embeddings_core::download::{download_artifacts, ST_CONFIG_NAMES};
 use text_embeddings_core::infer::Infer;
 use text_embeddings_core::queue::Queue;
@@ -664,6 +664,19 @@ pub struct ErrorResponse {
 
 impl From<TextEmbeddingsError> for ErrorResponse {
     fn from(err: TextEmbeddingsError) -> Self {
+        // `BackendError::InvalidMediaPayload` is the one backend error that is not a backend
+        // fault: it is raised for a payload the client sent — a truncated PNG, a WAV longer than
+        // the duration it declared, an image above the decode ceiling. Reported as
+        // `ErrorType::Backend` it would come back as `424 Failed Dependency`, which says "the
+        // server's dependency failed, try again" about a request that can never succeed as sent.
+        // It is a `422` like every other input-validation failure, and it is reported without the
+        // `Backend error:` prefix `TextEmbeddingsError::Backend` would otherwise add.
+        if let TextEmbeddingsError::Backend(BackendError::InvalidMediaPayload(message)) = err {
+            return Self {
+                error: message,
+                error_type: ErrorType::Validation,
+            };
+        }
         let error_type = match err {
             TextEmbeddingsError::Tokenizer(_) => ErrorType::Tokenizer,
             TextEmbeddingsError::Validation(_) => ErrorType::Validation,
