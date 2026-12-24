@@ -6,6 +6,7 @@ use std::fmt::Formatter;
 #[cfg(test)]
 use text_embeddings_backend::{
     media_token_budget, MediaBudgetError, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES,
+    MAX_MEDIA_ITEMS_PER_REQUEST,
 };
 use text_embeddings_backend::{MediaDeclaration, MediaKind};
 use text_embeddings_core::tokenization::EncodingInput;
@@ -903,22 +904,42 @@ mod tests {
         assert_eq!(req.inputs.into_vec().len(), 1);
     }
 
-    /// Exactly one item is admitted; two are refused, because `pixel_values` is indexed by image
-    /// while `input_ids` is indexed by sequence.
+    /// Several items are admitted — each as its own sequence, so `pixel_values`' image axis and
+    /// `input_ids`' sequence axis still agree — and charged the sum of their exact counts. Past the
+    /// per-request limit they are refused, so one client cannot monopolise a batch.
     #[test]
-    fn one_item_is_admitted_and_two_are_refused() {
+    fn items_are_admitted_up_to_the_per_request_limit() {
         let one = [MediaDeclaration::image(4_096)];
         assert_eq!(
             media_token_budget(&one, &OMNI, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
             Ok(261)
         );
+
         let two = [
             MediaDeclaration::image(4_096),
             MediaDeclaration::image(4_096),
         ];
-        assert!(matches!(
+        assert_eq!(
             media_token_budget(&two, &OMNI, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
-            Err(MediaBudgetError::TooManyItems { got: 2, limit: 1 })
+            Ok(522)
+        );
+
+        // The sum is what is charged, so a request whose items do not jointly fit is refused even
+        // though each item alone would have been admitted.
+        assert!(matches!(
+            media_token_budget(&two, &OMNI, 400, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            Err(MediaBudgetError::OverBudget {
+                needed: 522,
+                max_batch_tokens: 400
+            })
+        ));
+
+        let too_many =
+            vec![MediaDeclaration::image(4_096); MAX_MEDIA_ITEMS_PER_REQUEST + 1];
+        assert!(matches!(
+            media_token_budget(&too_many, &OMNI, 1 << 20, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            Err(MediaBudgetError::TooManyItems { limit, .. })
+                if limit == MAX_MEDIA_ITEMS_PER_REQUEST
         ));
     }
 
