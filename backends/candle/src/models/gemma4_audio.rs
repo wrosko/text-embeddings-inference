@@ -28,7 +28,7 @@
 use crate::layers::{Linear, RMSNorm};
 use crate::models::gemma4_vision::ClippableLinear;
 use candle::{DType, Device, Module, Result, Tensor, D};
-use candle_nn::{Conv1d, Conv1dConfig, Conv2d, Conv2dConfig, VarBuilder};
+use candle_nn::{Conv2d, Conv2dConfig, VarBuilder};
 use serde::Deserialize;
 
 /// `audio_config` of a Gemma 4 / EmbeddingGemma 2 `config.json`.
@@ -550,10 +550,11 @@ impl ConformerFeedForward {
 struct ConformerLightConv1d {
     pre_layer_norm: RMSNorm,
     linear_start: ClippableLinear,
-    depthwise_conv1d: Conv1d,
+    /// `depthwise_conv1d.weight` `(hidden, 1, kernel)` re-laid as `kernel` rows of `(1, 1, hidden)`
+    /// in `f32`, one per tap. See `forward` for why this is not a `candle_nn::Conv1d`.
+    depthwise_taps: Vec<Tensor>,
     conv_norm: RMSNorm,
     linear_end: ClippableLinear,
-    causal_padding: usize,
     gradient_clipping: f64,
 
     span: tracing::Span,
@@ -565,21 +566,19 @@ impl ConformerLightConv1d {
         Ok(Self {
             pre_layer_norm: RMSNorm::load(vb.pp("pre_layer_norm"), hidden, config.rms_norm_eps)?,
             linear_start: ClippableLinear::load(vb.pp("linear_start"), hidden, hidden * 2)?,
-            depthwise_conv1d: candle_nn::conv1d_no_bias(
-                hidden,
-                hidden,
-                config.conv_kernel_size,
-                Conv1dConfig {
-                    padding: 0,
-                    stride: 1,
-                    dilation: 1,
-                    groups: hidden,
-                },
-                vb.pp("depthwise_conv1d").to_dtype(DType::F32),
-            )?,
+            depthwise_taps: {
+                let kernel = config.conv_kernel_size;
+                let weight = vb
+                    .pp("depthwise_conv1d")
+                    .get((hidden, 1, kernel), "weight")?
+                    .to_dtype(DType::F32)?
+                    .reshape((hidden, kernel))?;
+                (0..kernel)
+                    .map(|tap| weight.narrow(1, tap, 1)?.reshape((1, 1, hidden)))
+                    .collect::<Result<Vec<_>>>()?
+            },
             conv_norm: RMSNorm::load(vb.pp("conv_norm"), hidden, config.rms_norm_eps)?,
             linear_end: ClippableLinear::load(vb.pp("linear_end"), hidden, hidden)?,
-            causal_padding: config.conv_kernel_size - 1,
             gradient_clipping: config.gradient_clipping,
             span: tracing::span!(tracing::Level::TRACE, "light_conv"),
         })
@@ -598,15 +597,21 @@ impl ConformerLightConv1d {
         let b = x.narrow(D::Minus1, half, half)?.to_dtype(DType::F32)?;
         let x = (a * candle_nn::ops::sigmoid(&b)?)?;
 
-        // Causal depth-wise conv over time, in `f32`
-        let x = x
-            .transpose(1, 2)?
-            .pad_with_zeros(D::Minus1, self.causal_padding, 0)?
-            .contiguous()?;
-        let x = self
-            .depthwise_conv1d
-            .forward(&x)?
-            .transpose(1, 2)?
+        // Causal depth-wise conv over time, in `f32`: `out[t, c] = sum_j w[c, j] * x[t + j - (k - 1), c]`
+        // with zeros before the clip. Written as `k` shifted multiply-adds over the `(b, t, c)`
+        // layout rather than through `candle_nn::Conv1d`, because candle 0.8 runs a grouped conv
+        // as `groups` separate convolutions — 1024 im2col + matmul launches per layer here, which
+        // made the audio tower slower on CUDA than on CPU
+        let (_, t, _) = x.dims3()?;
+        let kernel = self.depthwise_taps.len();
+        let padded = x.pad_with_zeros(1, kernel - 1, 0)?;
+        let mut acc = padded
+            .narrow(1, 0, t)?
+            .broadcast_mul(&self.depthwise_taps[0])?;
+        for (tap, weight) in self.depthwise_taps.iter().enumerate().skip(1) {
+            acc = (acc + padded.narrow(1, tap, t)?.broadcast_mul(weight)?)?;
+        }
+        let x = acc
             .to_dtype(dtype)?
             .clamp(-self.gradient_clipping, self.gradient_clipping)?;
 
@@ -674,7 +679,10 @@ pub struct Gemma4AudioTower {
 
 impl Gemma4AudioTower {
     pub fn load(vb: VarBuilder, config: &Gemma4AudioConfig) -> Result<Self> {
-        if config.hidden_size % config.num_attention_heads != 0 {
+        if !config
+            .hidden_size
+            .is_multiple_of(config.num_attention_heads)
+        {
             candle::bail!(
                 "the Gemma 4 audio tower needs `hidden_size` ({}) divisible by `num_attention_heads` ({})",
                 config.hidden_size,

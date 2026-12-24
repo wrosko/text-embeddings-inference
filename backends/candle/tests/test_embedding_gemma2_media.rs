@@ -134,10 +134,21 @@ fn test_embedding_gemma2_media() -> Result<()> {
     };
     let fixtures = load_fixtures(&dir)?;
 
-    let (model_root, dense_paths) = download_artifacts("google/embeddinggemma-2", None, None)?;
+    // NOTE: `TEI_GEMMA2_MODEL_DIR` points at a local snapshot directory, for machines that have
+    // the checkpoint but no Hub access (a CUDA build container, say)
+    let (model_root, dense_paths) = match std::env::var_os("TEI_GEMMA2_MODEL_DIR") {
+        Some(dir) => (PathBuf::from(dir), None),
+        None => download_artifacts("google/embeddinggemma-2", None, None)?,
+    };
+    // NOTE: `TEI_GEMMA2_DTYPE` selects the precision (`float32` or `float16`). Half precision is
+    // only meaningful on CUDA, where it also selects the flash-attention model when that feature
+    // is compiled in; its agreement with the f32 CPU references is necessarily looser
+    let dtype = std::env::var("TEI_GEMMA2_DTYPE").unwrap_or_else(|_| "float32".to_string());
+    let threshold = if dtype == "float16" { 0.999 } else { 0.9999 };
+    println!("dtype {dtype}, acceptance cosine > {threshold}");
     let backend = CandleBackend::new(
         &model_root,
-        "float32".to_string(),
+        dtype,
         ModelType::Embedding(Pool::Mean),
         dense_paths,
     )?;
@@ -165,8 +176,8 @@ fn test_embedding_gemma2_media() -> Result<()> {
         1.0 - audio_cos,
         max_abs_diff(&audio, &fixtures.audio_reference)
     );
-    assert!(image_cos > 0.9999, "image cosine {image_cos}");
-    assert!(audio_cos > 0.9999, "audio cosine {audio_cos}");
+    assert!(image_cos > threshold, "image cosine {image_cos}");
+    assert!(audio_cos > threshold, "audio cosine {audio_cos}");
 
     // 2. Both in one ragged batch (264 and 54 tokens, mixed modalities): exercises the flat
     //    index_add scatter and the padding; each must equal its single-item result
@@ -223,13 +234,113 @@ fn test_embedding_gemma2_media() -> Result<()> {
         1.0 - audio_e2e_cos
     );
     assert!(
-        image_e2e_cos > 0.9999,
+        image_e2e_cos > threshold,
         "bytes-in image cosine {image_e2e_cos}"
     );
     assert!(
-        audio_e2e_cos > 0.9999,
+        audio_e2e_cos > threshold,
         "bytes-in audio cosine {audio_e2e_cos}"
     );
+
+    Ok(())
+}
+
+/// Images of five different geometries (strong downscale, square, portrait, strong upscale,
+/// extreme aspect ratio) through the vision tower, against CPU ONNX references.
+///
+/// Driven by `TEI_GEMMA2_FIXTURES_EXTRA`, a directory holding, per case `<name>`,
+/// `<name>_pixel_values.bin` (f32 `[2520, 768]`), `<name>_position_ids.bin` (i64 `[2520, 2]`),
+/// `<name>_input_ids.bin` (i64) and `<name>_sentence_embedding.bin` (f32 `[768]`). Skips when
+/// unset. Each case has a different number of real patches, hence of soft tokens, so the final
+/// all-in-one batch exercises several images with different soft-token counts in one scatter.
+#[test]
+#[serial_test::serial]
+fn test_embedding_gemma2_media_image_shapes() -> Result<()> {
+    let Some(dir) = std::env::var_os("TEI_GEMMA2_FIXTURES_EXTRA").map(PathBuf::from) else {
+        eprintln!(
+            "TEI_GEMMA2_FIXTURES_EXTRA is not set; skipping the EmbeddingGemma 2 image shapes test"
+        );
+        return Ok(());
+    };
+    const CASES: [&str; 5] = [
+        "big_1920x1280",
+        "square_512",
+        "tall_300x900",
+        "tiny_40x30",
+        "wide_1000x50",
+    ];
+
+    let device = Device::Cpu;
+    let mut items = Vec::with_capacity(CASES.len());
+    let mut references = Vec::with_capacity(CASES.len());
+    for name in CASES {
+        let input_ids: Vec<u32> = read_i64(&dir.join(format!("{name}_input_ids.bin")))?
+            .into_iter()
+            .map(|id| id as u32)
+            .collect();
+        let pixel_values = read_f32(&dir.join(format!("{name}_pixel_values.bin")))?;
+        let n_patches = pixel_values.len() / 768;
+        let pixel_values = Tensor::from_vec(pixel_values, (1, n_patches, 768), &device)?;
+        let position_ids = read_i64(&dir.join(format!("{name}_position_ids.bin")))?;
+        let n_real = position_ids.chunks_exact(2).filter(|p| p[0] >= 0).count();
+        let position_ids = Tensor::from_vec(position_ids, (1, n_patches, 2), &device)?;
+        // `<bos> <boi> <image> x n_soft <eoi> <eos>`, and 3x3 pooling over the real patches
+        let n_soft = input_ids.len() - 4;
+        assert_eq!(n_soft * 9, n_real, "{name}: soft tokens vs real patches");
+        items.push(PreparedMedia::Image {
+            input_ids,
+            pixel_values,
+            position_ids,
+        });
+        references.push(read_f32(
+            &dir.join(format!("{name}_sentence_embedding.bin")),
+        )?);
+    }
+
+    let (model_root, dense_paths) = match std::env::var_os("TEI_GEMMA2_MODEL_DIR") {
+        Some(dir) => (PathBuf::from(dir), None),
+        None => download_artifacts("google/embeddinggemma-2", None, None)?,
+    };
+    let dtype = std::env::var("TEI_GEMMA2_DTYPE").unwrap_or_else(|_| "float32".to_string());
+    let threshold = if dtype == "float16" { 0.999 } else { 0.9999 };
+    println!("dtype {dtype}, acceptance cosine > {threshold}");
+    let backend = CandleBackend::new(
+        &model_root,
+        dtype,
+        ModelType::Embedding(Pool::Mean),
+        dense_paths,
+    )?;
+    assert!(backend.supports_media(), "the media towers did not load");
+
+    // 1. One image at a time against its reference
+    let mut singles = Vec::with_capacity(CASES.len());
+    for ((name, item), reference) in CASES.iter().zip(&items).zip(&references) {
+        let started = std::time::Instant::now();
+        let embedding = backend.embed_media_tensors(std::slice::from_ref(item))?;
+        let ms = started.elapsed().as_secs_f64() * 1e3;
+        let embedding = l2_normalize(&embedding[0]);
+        let cos = cosine(&embedding, reference);
+        println!(
+            "{name}: n_soft {}, 1 - cos = {:.3e}, max |diff| {:.3e}, {ms:.1} ms",
+            item.input_ids().len() - 4,
+            1.0 - cos,
+            max_abs_diff(&embedding, reference)
+        );
+        assert!(cos > threshold, "{name}: cosine {cos}");
+        singles.push(embedding);
+    }
+
+    // 2. All five in one batch (222..266 soft tokens each): each must equal its single-item result
+    let started = std::time::Instant::now();
+    let batched = backend.embed_media_tensors(&items)?;
+    let ms = started.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(batched.len(), CASES.len());
+    for ((name, single), batched) in CASES.iter().zip(&singles).zip(&batched) {
+        let cos = cosine(&l2_normalize(batched), single);
+        println!("{name}: batch of 5 vs single 1 - cos = {:.3e}", 1.0 - cos);
+        assert!(cos > 0.99999, "{name}: batched cosine {cos}");
+    }
+    println!("batch of 5: {ms:.1} ms");
 
     Ok(())
 }

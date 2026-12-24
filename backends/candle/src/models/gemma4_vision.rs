@@ -549,7 +549,7 @@ impl Gemma4VisionTower {
                 );
             }
         }
-        if config.head_dim % 4 != 0 {
+        if !config.head_dim.is_multiple_of(4) {
             candle::bail!(
                 "the Gemma 4 vision tower needs `head_dim` divisible by 4 for axial RoPE, got {}",
                 config.head_dim
@@ -634,7 +634,7 @@ impl Gemma4VisionTower {
                 .forward(&pixel_values, &clamped_positions, &padding)?;
 
         // Keys at padded patches are masked out; padded queries run but are discarded
-        let attention_bias = if plan.padding.iter().any(|&p| p == 1) {
+        let attention_bias = if plan.padding.contains(&1) {
             let bias: Vec<f32> = plan
                 .padding
                 .iter()

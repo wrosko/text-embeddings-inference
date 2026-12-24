@@ -69,7 +69,8 @@ Ember, GTE and E5. TEI implements many features such as:
 #### Text Embeddings
 
 Text Embeddings Inference currently supports Nomic, BERT, CamemBERT, XLM-RoBERTa models with absolute positions, JinaBERT
-model with Alibi positions and Mistral, Alibaba GTE, Qwen2 models with Rope positions, MPNet, ModernBERT, Qwen3, Gemma3, and EmbeddingGemma2 (text only).
+model with Alibi positions and Mistral, Alibaba GTE, Qwen2 models with Rope positions, MPNet, ModernBERT, Qwen3, Gemma3, and EmbeddingGemma2
+(text, plus image and audio input through `/embed_media` on the Candle and ONNX Runtime backends).
 
 Below are some examples of the currently supported models:
 
@@ -93,7 +94,7 @@ Below are some examples of the currently supported models:
 | N/A       | 434M                   | Alibaba GTE    | [Alibaba-NLP/gte-large-en-v1.5](https://hf.co/Alibaba-NLP/gte-large-en-v1.5)                     |
 | N/A       | 396M                   | ModernBERT     | [answerdotai/ModernBERT-large](https://hf.co/answerdotai/ModernBERT-large)                       |
 | N/A       | 340M                   | Qwen3          | [voyageai/voyage-4-nano](https://hf.co/voyageai/voyage-4-nano)                                   |
-| N/A       | 270M (text)            | EmbeddingGemma2 | [google/embeddinggemma-2](https://hf.co/google/embeddinggemma-2)                                 |
+| N/A       | 270M (+ vision, audio) | EmbeddingGemma2 | [google/embeddinggemma-2](https://hf.co/google/embeddinggemma-2)                                 |
 | N/A       | 137M                   | JinaBERT       | [jinaai/jina-embeddings-v2-base-en](https://hf.co/jinaai/jina-embeddings-v2-base-en)             |
 | N/A       | 137M                   | JinaBERT       | [jinaai/jina-embeddings-v2-base-code](https://hf.co/jinaai/jina-embeddings-v2-base-code)         |
 
