@@ -65,6 +65,11 @@ pub enum AudioError {
     },
     Wav(String),
     UnsupportedWav(String),
+    /// More channels than any real layout has. See [`MAX_CHANNELS`].
+    TooManyChannels {
+        got: u16,
+        limit: u16,
+    },
 }
 
 impl std::fmt::Display for AudioError {
@@ -77,6 +82,11 @@ impl std::fmt::Display for AudioError {
             ),
             AudioError::Wav(m) => write!(f, "wav decode error: {m}"),
             AudioError::UnsupportedWav(m) => write!(f, "unsupported wav: {m}"),
+            AudioError::TooManyChannels { got, limit } => write!(
+                f,
+                "the wav header declares {got} channels, more than the {limit} this server will \
+                 downmix"
+            ),
         }
     }
 }
@@ -373,10 +383,76 @@ pub fn log_mel(samples: &[f32], sample_rate: u32) -> Result<(Vec<f32>, Vec<bool>
 // WAV decoding
 // ---------------------------------------------------------------------------
 
+/// Channels this front end will accept and downmix.
+///
+/// The WAV header carries the channel count as a `u16`, so a payload may declare up to 65535 of
+/// them; `hound` only requires that the declared block alignment divides by it, which a crafted
+/// header satisfies trivially. 64 is far above the largest standardised layout in existence (22.2
+/// broadcast surround is 24 channels, third-order ambisonics is 16), and the front end averages
+/// every channel into one anyway, so nothing above this could carry information the model sees.
+///
+/// This is hygiene rather than a plugged hole: a 32767-channel payload is served correctly today,
+/// because `hound` guarantees the sample count is a whole multiple of the channel count and the
+/// downmix is a plain average over exact chunks. It is refused so that the accepted shape of a
+/// payload is something a reader can state, rather than something that happens to work out.
+pub const MAX_CHANNELS: u16 = 64;
+
 /// Decoded waveform: mono f32 in `[-1, 1]` plus its sample rate.
 pub struct Waveform {
     pub samples: Vec<f32>,
     pub sample_rate: u32,
+}
+
+/// What a WAV payload's header *claims*, read without decoding a single sample.
+///
+/// The audio analogue of [`super::decode::probe_dimensions`], and it exists for the same reason:
+/// the token count follows from the clip's length, a client may declare a length that is not the
+/// one in the file, and the check for that used to happen after the log-mel front end had already
+/// run over every frame of it. `hound::WavReader::new` parses the header and stops, so the
+/// sample count, rate and channel count are all available before any sample buffer exists.
+///
+/// `n_samples` comes from the declared `data` chunk length, which is an **upper bound** on what
+/// will actually be read: a header that overstates it is refused here if it overstates it past the
+/// admitted budget, and refused by `hound` on the short read if it does not. It never understates,
+/// because the sample iterator stops at the declared count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WavProbe {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Samples per channel, i.e. what the log-mel front end will see after the downmix.
+    pub n_samples: u64,
+}
+
+/// Read a WAV payload's header, allocating nothing proportional to what it declares.
+pub fn probe_wav(bytes: &[u8]) -> Result<WavProbe> {
+    let cursor = std::io::Cursor::new(bytes);
+    let reader = hound::WavReader::new(cursor).map_err(|e| AudioError::Wav(e.to_string()))?;
+    let spec = reader.spec();
+    check_channels(spec.channels)?;
+    if spec.sample_rate != SAMPLING_RATE {
+        return Err(AudioError::SampleRate {
+            got: spec.sample_rate,
+            expected: SAMPLING_RATE,
+        });
+    }
+    Ok(WavProbe {
+        sample_rate: spec.sample_rate,
+        channels: spec.channels,
+        n_samples: u64::from(reader.duration()),
+    })
+}
+
+fn check_channels(channels: u16) -> Result<()> {
+    if channels == 0 {
+        return Err(AudioError::UnsupportedWav("zero channels".into()));
+    }
+    if channels > MAX_CHANNELS {
+        return Err(AudioError::TooManyChannels {
+            got: channels,
+            limit: MAX_CHANNELS,
+        });
+    }
+    Ok(())
 }
 
 /// Decode a WAV file from bytes.
@@ -387,10 +463,8 @@ pub fn decode_wav(bytes: &[u8]) -> Result<Waveform> {
     let cursor = std::io::Cursor::new(bytes);
     let mut reader = hound::WavReader::new(cursor).map_err(|e| AudioError::Wav(e.to_string()))?;
     let spec = reader.spec();
+    check_channels(spec.channels)?;
     let channels = spec.channels as usize;
-    if channels == 0 {
-        return Err(AudioError::UnsupportedWav("zero channels".into()));
-    }
 
     let interleaved: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
         (hound::SampleFormat::Int, 16) => reader
