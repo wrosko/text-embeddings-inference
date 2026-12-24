@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::{Div, Mul};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use ndarray::{s, Axis};
@@ -68,7 +68,6 @@ fn ort_environment() -> Result<&'static Environment, BackendError> {
 /// media session quietly landing on CPU while the text session held VRAM would be invisible in
 /// every output except the latency.
 fn commit_session(onnx_path: &Path, label: &str) -> Result<Session, BackendError> {
-    #[allow(unused_mut)]
     let mut builder = Session::builder(ort_environment()?)
         .s()?
         .with_intra_threads(num_cpus::get())
@@ -95,6 +94,14 @@ fn commit_session(onnx_path: &Path, label: &str) -> Result<Session, BackendError
             Ok("0") | Ok("false") | Ok("no")
         );
 
+        // The CUDA EP's own options are left at their defaults deliberately. Every one that could
+        // plausibly apply here was measured on both models and none moved the median outside the
+        // run-to-run spread; see the commit that added this note for the numbers. Briefly:
+        // `prefer_nhwc` and `cudnn_conv_algo_search` only touch `Conv` nodes, and the two image
+        // graphs contain none at all (the ViT patch embedding is a `MatMul` on pre-extracted
+        // patches); `use_tf32` left the embeddings bit-identical, i.e. it never engaged; and
+        // `enable_cuda_graph` needs `IoBinding` with stable input *addresses*, which a server that
+        // decodes a different payload per request cannot provide.
         let cuda = ort::ep::CUDA::default().with_device_id(device_id).build();
         let cuda = if required {
             cuda.error_on_failure()
@@ -126,10 +133,65 @@ fn commit_session(onnx_path: &Path, label: &str) -> Result<Session, BackendError
         }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    let _ = label;
+    // `ORT_PROFILE=<dir>` writes one ONNX Runtime profile JSON per graph into `<dir>`, named
+    // after the graph. Off unless asked for: it instruments every node and roughly quadruples
+    // the per-request time, so it is a diagnostic, never a serving configuration.
+    if let Ok(dir) = std::env::var("ORT_PROFILE") {
+        builder = builder.with_profiling(format!("{dir}/{label}")).s()?;
+        tracing::warn!(
+            "`ORT_PROFILE` is set: the {label} graph will write a node-level profile to {dir} and \
+             run considerably slower than it otherwise would."
+        );
+    }
 
     builder.commit_from_file(onnx_path).s()
+}
+
+/// Which precision variant of a graph to load.
+///
+/// ONNX Runtime takes the precision from the **file**, not from a session option: a repository
+/// ships `vision_model.onnx` and `vision_model_fp16.onnx` side by side and the dtype flag picks
+/// between them. Both of the repositories this backend serves export their fp16 variants with
+/// `float32` graph *inputs and outputs* — the cast to half happens inside the graph — so nothing
+/// about feeding or reading a session changes with this. Only the file does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Precision {
+    Float32,
+    Float16,
+}
+
+impl Precision {
+    /// The filename suffix this precision's export carries, before `.onnx`.
+    fn suffix(self) -> &'static str {
+        match self {
+            Precision::Float32 => "",
+            Precision::Float16 => "_fp16",
+        }
+    }
+}
+
+/// Resolve the file for one graph, preferring this precision's variant.
+///
+/// `None` means the directory ships neither variant, which is how media discovery concludes a
+/// modality simply is not exported. A requested fp16 variant that is missing while the fp32 one
+/// is there falls back with a warning rather than refusing to start: a repository is allowed to
+/// quantize some components and not others, and half of a model served at the wrong precision is
+/// still better diagnosed from a log line than from a failed start-up.
+fn resolve_graph(dir: &Path, stem: &str, precision: Precision, label: &str) -> Option<PathBuf> {
+    let preferred = dir.join(format!("{stem}{}.onnx", precision.suffix()));
+    if preferred.exists() {
+        return Some(preferred);
+    }
+    let fallback = dir.join(format!("{stem}.onnx"));
+    if precision != Precision::Float32 && fallback.exists() {
+        tracing::warn!(
+            "no {} next to the {label} graph; falling back to the float32 export at {}",
+            preferred.display(),
+            fallback.display()
+        );
+        return Some(fallback);
+    }
+    None
 }
 
 /// Fail start-up unless `session` declares every one of `required` as an input.
@@ -485,10 +547,14 @@ impl OrtBackend {
         dtype: String,
         model_type: ModelType,
     ) -> Result<Self, BackendError> {
-        if dtype != "float32" {
-            return Err(BackendError::Start(format!(
-                "Dtype {dtype} is not supported for `ort`, only float32."
-            )));
+        let precision = match dtype.as_str() {
+            "float32" => Precision::Float32,
+            "float16" => Precision::Float16,
+            other => {
+                return Err(BackendError::Start(format!(
+                    "Dtype {other} is not supported for `ort`, only float32 and float16."
+                )));
+            }
         };
 
         let pool = match model_type {
@@ -503,13 +569,14 @@ impl OrtBackend {
             },
         };
 
-        let onnx_path = {
-            let default_path = model_path.join("model.onnx");
-            match default_path.exists() {
-                true => default_path,
-                false => model_path.join("onnx/model.onnx"),
-            }
-        };
+        // The text graph sits either at the model root or under `onnx/`. Each location is asked
+        // for this precision's variant first; the fp32 name is the fallback within each, so a
+        // directory that ships `onnx/model_fp16.onnx` is not beaten by a root `model.onnx`.
+        let onnx_path = resolve_graph(model_path, "model", precision, "text")
+            .or_else(|| resolve_graph(&model_path.join("onnx"), "model", precision, "text"))
+            // Keep the pre-existing "not found" behaviour: `commit_from_file` reports the missing
+            // path, which is a better message than anything invented here.
+            .unwrap_or_else(|| model_path.join("onnx/model.onnx"));
 
         let config: Config = {
             let content = std::fs::read_to_string(model_path.join("config.json"))
@@ -641,10 +708,10 @@ impl OrtBackend {
         };
 
         let media_graphs = if chained {
-            let vision_path = graph_dir.join("vision_encoder.onnx");
-            let audio_path = graph_dir.join("audio_encoder.onnx");
+            let vision_path = resolve_graph(graph_dir, "vision_encoder", precision, "vision");
+            let audio_path = resolve_graph(graph_dir, "audio_encoder", precision, "audio");
 
-            let vision = if vision_path.exists() {
+            let vision = if let Some(vision_path) = vision_path {
                 tracing::info!("Found a vision encoder at {}", vision_path.display());
                 let encoder = commit_session(&vision_path, "vision")?;
                 require_inputs(&encoder, "vision", &["pixel_values", "pixel_position_ids"])?;
@@ -655,7 +722,7 @@ impl OrtBackend {
                 None
             };
 
-            let audio = if audio_path.exists() {
+            let audio = if let Some(audio_path) = audio_path {
                 tracing::info!("Found an audio encoder at {}", audio_path.display());
                 let encoder = commit_session(&audio_path, "audio")?;
                 require_inputs(
@@ -689,10 +756,10 @@ impl OrtBackend {
                 ),
             }
         } else {
-            let vision_path = graph_dir.join("vision_model.onnx");
-            let audio_path = graph_dir.join("audio_model.onnx");
+            let vision_path = resolve_graph(graph_dir, "vision_model", precision, "vision");
+            let audio_path = resolve_graph(graph_dir, "audio_model", precision, "audio");
 
-            let vision = if vision_path.exists() {
+            let vision = if let Some(vision_path) = vision_path {
                 tracing::info!("Found a vision graph at {}", vision_path.display());
                 let graph = commit_session(&vision_path, "vision")?;
                 // A self-contained media graph takes the prompt itself, which is precisely what
@@ -703,7 +770,7 @@ impl OrtBackend {
                 None
             };
 
-            let audio = if audio_path.exists() {
+            let audio = if let Some(audio_path) = audio_path {
                 tracing::info!("Found an audio graph at {}", audio_path.display());
                 let graph = commit_session(&audio_path, "audio")?;
                 require_inputs(
@@ -1610,7 +1677,23 @@ fn sentence_embedding(outputs: &ort::session::SessionOutputs) -> Result<Vec<f32>
             )))
         }
     };
-    Ok(row.to_vec())
+    // A graph that overflows returns a confident vector of NaNs, which the router would hand to
+    // the client as an embedding and a vector store would happily index. This is not theoretical:
+    // `knowledgator/OmniDeBERTa-100M-A30M-Embedder`'s shipped `*_fp16.onnx` exports do exactly
+    // that on the CUDA execution provider — the half-precision relative-position MatMul in
+    // `encoder/layer.2` overflows to infinity, and everything downstream is NaN. (The same files
+    // are finite on the CPU provider, which computes fp16 ops in float32, so the export alone
+    // does not reveal it; only running it on the device does.) 768 floats is nothing next to a
+    // graph run, so this is checked on every media embedding rather than hoped about.
+    let row = row.to_vec();
+    if let Some(bad) = row.iter().position(|v| !v.is_finite()) {
+        return Err(BackendError::Inference(format!(
+            "the media graph returned a non-finite embedding (element {bad} is {}). This is \
+             usually a float16 export overflowing on the GPU: try `--dtype float32`.",
+            row[bad]
+        )));
+    }
+    Ok(row)
 }
 
 fn insert_pooled_embeddings<T: Copy + Into<f32>>(

@@ -356,14 +356,6 @@ pub fn preprocess_rgb_chw(
             *slot = x;
         }
     }
-    let rplane = th * tw;
-    let mut scaled = vec![0f32; 3 * rplane];
-    for c in 0..3 {
-        for p in 0..rplane {
-            scaled[c * rplane + p] = lut[c][resized[c * rplane + p] as usize];
-        }
-    }
-
     // Step 3: patchify.
     let grid_rows = th / cfg.patch_size;
     let grid_cols = tw / cfg.patch_size;
@@ -375,12 +367,35 @@ pub fn preprocess_rgb_chw(
             pooling_kernel_size: cfg.pooling_kernel_size,
         });
     }
-    let patches = patchify(&scaled, th, tw, cfg.patch_size);
-
-    // Step 4+5: pad patches with 0 and positions with -1, up to max_patches.
+    // Steps 2-5 fused: rescale, patchify and pad in one pass.
+    //
+    // Written separately they cost three full-size `f32` buffers — the rescaled plane, the
+    // patch tensor, and the zero-padded `pixel_values` the patches are then copied into — for a
+    // 960x624 image that is about 22 MB of allocation and traffic per request, which was
+    // measurably more than the resize it followed. The LUT is applied straight into the final
+    // padded tensor at the patch offset it belongs to, so the values are exactly the ones
+    // [`patchify`] would have produced from a rescaled plane; the padding rows are the zeros the
+    // allocation already provides.
     let patch_dim = cfg.patch_dim();
     let mut pixel_values = vec![0f32; max_patches * patch_dim];
-    pixel_values[..patches.len()].copy_from_slice(&patches);
+    let rplane = th * tw;
+    let patch_size = cfg.patch_size;
+    for pr in 0..grid_rows {
+        for pc in 0..grid_cols {
+            let base = (pr * grid_cols + pc) * patch_dim;
+            for py in 0..patch_size {
+                let y = pr * patch_size + py;
+                let row = y * tw + pc * patch_size;
+                let dst = &mut pixel_values[base + py * patch_size * 3..][..patch_size * 3];
+                for (px, pixel) in dst.chunks_exact_mut(3).enumerate() {
+                    let p = row + px;
+                    pixel[0] = lut[0][resized[p] as usize];
+                    pixel[1] = lut[1][resized[rplane + p] as usize];
+                    pixel[2] = lut[2][resized[2 * rplane + p] as usize];
+                }
+            }
+        }
+    }
     let pos = position_ids(grid_rows, grid_cols, max_patches);
 
     Ok(ImageInputs {
@@ -410,6 +425,46 @@ mod tests {
         assert_eq!((th, tw), (624, 960));
         assert_eq!((th / 16, tw / 16), (39, 60));
         assert_eq!(39 * 60, 2340);
+    }
+
+    /// The fused rescale/patchify/pad writes exactly what the three separate steps wrote.
+    ///
+    /// [`preprocess_rgb_chw`] no longer materialises a rescaled plane and a patch tensor before
+    /// the padded one; it applies the LUT straight into the final offsets. [`patchify`] is kept as
+    /// the documented reference for the element order, and this is the check that the fused code
+    /// still produces it, on the raw bits, at the shipped geometry.
+    #[test]
+    fn the_fused_rescale_and_patchify_matches_the_separate_steps() {
+        let cfg = ImageConfig::default();
+        let (h, w) = (64usize, 96usize);
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let chw: Vec<u8> = (0..3 * h * w)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect();
+
+        let got = preprocess_rgb_chw(&chw, h, w, &cfg).expect("preprocesses");
+
+        // The reference, written out as the three separate steps it used to be: resize, then
+        // rescale the whole plane, then patchify it.
+        let (th, tw) = (got.resized_height, got.resized_width);
+        let resized = gemma2_resize::resize_bicubic(&chw, 3, h, w, th, tw, &cfg.resize);
+        let scale = cfg.rescale_factor as f32;
+        let scaled: Vec<f32> = resized.iter().map(|&v| v as f32 * scale).collect();
+        let want = patchify(&scaled, th, tw, cfg.patch_size);
+
+        let mismatch = got.pixel_values[..want.len()]
+            .iter()
+            .zip(&want)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(mismatch, 0, "{mismatch} patch elements differ");
+        assert!(
+            got.pixel_values[want.len()..].iter().all(|&v| v == 0.0),
+            "the padding rows are not zero"
+        );
     }
 
     #[test]

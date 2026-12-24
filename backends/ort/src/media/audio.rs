@@ -217,13 +217,38 @@ pub fn n_frames_for(n_samples: usize) -> usize {
     .unwrap_or(usize::MAX)
 }
 
+/// One FFT bin's non-zero span of the mel bank.
+///
+/// The triangular bank is sparse: filter `j` is non-zero only between `filter_freqs[j]` and
+/// `filter_freqs[j + 2]`, so each of the 257 bins feeds a handful of adjacent mel channels out of
+/// 128 — a few hundred non-zero weights in the whole 32 896-entry matrix. Walking the span
+/// instead of the row is what turns the mel projection from the dominant cost of the front end
+/// into a rounding error on it.
+///
+/// Dropping a zero weight is exact, not an approximation: the skipped term is `mag * 0.0`, the
+/// weights and magnitudes are all non-negative so no accumulator is ever `-0.0`, and `x + 0.0 ==
+/// x` for every other finite `x`. The surviving terms are added in the same bin order as before,
+/// which is what keeps each sum bit-for-bit identical.
+#[derive(Clone, Copy)]
+struct BinSpan {
+    /// First mel channel this bin contributes to.
+    mel_start: u32,
+    /// Offset of this bin's weights in [`LogMel::mel_weights`].
+    weight_offset: u32,
+    /// Number of consecutive mel channels, i.e. of weights.
+    len: u32,
+}
+
 /// Precomputed, reusable front end (window, mel bank, FFT plan).
 pub struct LogMel {
     /// The python constructor's float32 window, promoted to f64 so the inner loop needs no cast.
     /// The *values* are the float32 ones — that is spec — only the accumulation is wider.
     window64: Vec<f64>,
-    /// `[257][128]`, row-major; same float32 values, same promotion.
-    mel_filters64: Vec<Vec<f64>>,
+    /// Per-FFT-bin span into `mel_weights`; `[257]`.
+    bin_spans: Vec<BinSpan>,
+    /// The non-zero mel weights of every bin, concatenated in bin order. The same float32 values
+    /// the dense `[257][128]` matrix held, with the same promotion to f64.
+    mel_weights: Vec<f64>,
     fft: Arc<dyn rustfft::Fft<f64>>,
 }
 
@@ -253,15 +278,43 @@ impl LogMel {
             SAMPLING_RATE,
         );
         let window64 = window.iter().map(|&v| v as f64).collect();
-        let mel_filters64 = mel_filters
-            .iter()
-            .map(|r| r.iter().map(|&v| v as f64).collect())
-            .collect();
+
+        // Compress each bin's row to its non-zero span. `mel_filters` is already the float32
+        // matrix the python constructor produces; only its zeros are dropped.
+        let mut bin_spans = Vec::with_capacity(mel_filters.len());
+        let mut mel_weights = Vec::new();
+        for row in &mel_filters {
+            let span = match row.iter().position(|&v| v != 0.0) {
+                Some(start) => {
+                    let end = row
+                        .iter()
+                        .rposition(|&v| v != 0.0)
+                        .expect("a first non-zero implies a last");
+                    let weight_offset = mel_weights.len() as u32;
+                    mel_weights.extend(row[start..=end].iter().map(|&v| v as f64));
+                    BinSpan {
+                        mel_start: start as u32,
+                        weight_offset,
+                        len: (end + 1 - start) as u32,
+                    }
+                }
+                // An all-zero row contributes nothing: the lowest filters really are empty, see
+                // `mel_filter_bank`.
+                None => BinSpan {
+                    mel_start: 0,
+                    weight_offset: mel_weights.len() as u32,
+                    len: 0,
+                },
+            };
+            bin_spans.push(span);
+        }
+
         let fft = FftPlanner::<f64>::new().plan_fft_forward(FFT_LENGTH);
 
         Self {
             window64,
-            mel_filters64,
+            bin_spans,
+            mel_weights,
             fft,
         }
     }
@@ -330,43 +383,60 @@ impl LogMel {
 
     fn fill(&self, sig: &[f32], n_frames: usize, out: &mut [f32]) {
         let fft = &self.fft;
+        // Re-zeroed every frame, not once: `Fft::process` is in-place, so the previous frame's
+        // spectrum is sitting in the zero-padding region when the next frame starts.
         let mut buf = vec![Complex64::new(0.0, 0.0); FFT_LENGTH];
         let mut acc = vec![0.0f64; FEATURE_SIZE];
         let floor = MEL_FLOOR as f64;
         for i in 0..n_frames {
             let frame = &sig[i * HOP_LENGTH..i * HOP_LENGTH + FRAME_LENGTH];
-            for (k, slot) in buf.iter_mut().enumerate() {
-                *slot = if k < FRAME_LENGTH {
-                    Complex64::new(frame[k] as f64 * self.window64[k], 0.0)
-                } else {
-                    Complex64::new(0.0, 0.0)
-                };
+            let (windowed, tail) = buf.split_at_mut(FRAME_LENGTH);
+            for ((slot, &sample), &w) in windowed.iter_mut().zip(frame).zip(&self.window64) {
+                *slot = Complex64::new(sample as f64 * w, 0.0);
             }
+            tail.fill(Complex64::new(0.0, 0.0));
             fft.process(&mut buf);
             acc.iter_mut().for_each(|v| *v = 0.0);
-            for (b, bin) in buf.iter().enumerate().take(NUM_FREQUENCY_BINS) {
+            for (bin, span) in buf.iter().zip(&self.bin_spans).take(NUM_FREQUENCY_BINS) {
                 let mag = bin.norm();
-                if mag == 0.0 {
+                if mag == 0.0 || span.len == 0 {
                     continue;
                 }
-                let filt = &self.mel_filters64[b];
-                for j in 0..FEATURE_SIZE {
-                    acc[j] += mag * filt[j];
+                let start = span.mel_start as usize;
+                let offset = span.weight_offset as usize;
+                let len = span.len as usize;
+                for (a, &w) in acc[start..start + len]
+                    .iter_mut()
+                    .zip(&self.mel_weights[offset..offset + len])
+                {
+                    *a += mag * w;
                 }
             }
             let row = &mut out[i * FEATURE_SIZE..(i + 1) * FEATURE_SIZE];
-            for j in 0..FEATURE_SIZE {
-                row[j] = (acc[j] + floor).ln() as f32;
+            for (slot, &a) in row.iter_mut().zip(acc.iter()) {
+                *slot = (a + floor).ln() as f32;
             }
         }
     }
 }
 
-/// Convenience wrapper: builds a fresh [`LogMel`] per call (f64 accumulation).
+/// The process-wide front end.
+///
+/// The window, the mel bank and the FFT plan depend on nothing but the compile-time constants, so
+/// there is exactly one of them for the life of the process. Before this, [`log_mel`] built a
+/// fresh one per clip; measured on the 2 s fixture that cost 0.138 ms of the 0.897 ms the call
+/// took, which is small next to the projection itself but is pure waste — the constants are
+/// identical every time.
+fn shared_log_mel() -> &'static LogMel {
+    static SHARED: std::sync::OnceLock<LogMel> = std::sync::OnceLock::new();
+    SHARED.get_or_init(LogMel::new)
+}
+
+/// Compute log-mel features with the process-wide front end (f64 accumulation).
 ///
 /// Returns `(features[n_frames * 128] row-major, mask[n_frames], n_frames)`.
 pub fn log_mel(samples: &[f32], sample_rate: u32) -> Result<(Vec<f32>, Vec<bool>, usize)> {
-    LogMel::new().compute(samples, sample_rate)
+    shared_log_mel().compute(samples, sample_rate)
 }
 
 // ---------------------------------------------------------------------------
@@ -505,6 +575,99 @@ mod tests {
         let clip = core::MediaKind::Audio { duration_ms: 2_000 };
         assert_eq!(omni.sequence_tokens(&clip), Ok(55));
         assert_eq!(gemma.sequence_tokens(&clip), Ok(54));
+    }
+
+    /// The sparse mel projection is **bit-for-bit** the dense one.
+    ///
+    /// The shipping `fill` walks only each FFT bin's non-zero span of the triangular bank. This
+    /// test recomputes the same features through the dense `[257][128]` matrix — the loop the
+    /// sparse one replaced, written out here rather than kept as a second shipping path — and
+    /// compares the raw bits. It is the gate on the claim in [`BinSpan`]: dropping a zero weight
+    /// changes nothing, because the surviving terms are added in the same order.
+    #[test]
+    fn the_sparse_mel_projection_matches_the_dense_one_bit_for_bit() {
+        let bank = mel_filter_bank(
+            NUM_FREQUENCY_BINS,
+            FEATURE_SIZE,
+            MIN_FREQUENCY,
+            MAX_FREQUENCY,
+            SAMPLING_RATE,
+        );
+        let dense: Vec<Vec<f64>> = bank
+            .iter()
+            .map(|r| r.iter().map(|&v| v as f64).collect())
+            .collect();
+        let window: Vec<f64> = hann_periodic(FRAME_LENGTH)
+            .iter()
+            .map(|&v| v as f64)
+            .collect();
+        let fft = FftPlanner::<f64>::new().plan_fft_forward(FFT_LENGTH);
+        let floor = MEL_FLOOR as f64;
+
+        // A deterministic, broadband signal: a cheap LCG mapped to [-1, 1), so every bin carries
+        // a non-trivial magnitude and no span is exercised only at zero.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let samples: Vec<f32> = (0..16_000)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                ((state >> 40) as f32 / 8_388_608.0) - 1.0
+            })
+            .collect();
+
+        let logmel = LogMel::new();
+        let (got, _, n_frames) = logmel.compute(&samples, SAMPLING_RATE).expect("16 kHz");
+
+        let sig = LogMel::padded_signal(&samples);
+        let mut want = vec![0.0f32; n_frames * FEATURE_SIZE];
+        let mut buf = vec![Complex64::new(0.0, 0.0); FFT_LENGTH];
+        let mut acc = vec![0.0f64; FEATURE_SIZE];
+        for i in 0..n_frames {
+            let frame = &sig[i * HOP_LENGTH..i * HOP_LENGTH + FRAME_LENGTH];
+            for (k, slot) in buf.iter_mut().enumerate() {
+                *slot = if k < FRAME_LENGTH {
+                    Complex64::new(frame[k] as f64 * window[k], 0.0)
+                } else {
+                    Complex64::new(0.0, 0.0)
+                };
+            }
+            fft.process(&mut buf);
+            acc.iter_mut().for_each(|v| *v = 0.0);
+            for (b, bin) in buf.iter().enumerate().take(NUM_FREQUENCY_BINS) {
+                let mag = bin.norm();
+                if mag == 0.0 {
+                    continue;
+                }
+                for j in 0..FEATURE_SIZE {
+                    acc[j] += mag * dense[b][j];
+                }
+            }
+            for j in 0..FEATURE_SIZE {
+                want[i * FEATURE_SIZE + j] = (acc[j] + floor).ln() as f32;
+            }
+        }
+
+        // `compute` zeroes the frames past the last valid window; compare only the real ones,
+        // which is where the projection actually ran.
+        let valid = (0..n_frames)
+            .filter(|i| i * HOP_LENGTH + FRAME_LENGTH < samples.len() + FRAME_LENGTH / 2)
+            .count();
+        assert!(valid > 0, "the signal produced no valid frames");
+        let mismatch = got[..valid * FEATURE_SIZE]
+            .iter()
+            .zip(&want[..valid * FEATURE_SIZE])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let worst = got[..valid * FEATURE_SIZE]
+            .iter()
+            .zip(&want[..valid * FEATURE_SIZE])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            mismatch,
+            0,
+            "{mismatch}/{} features differ from the dense projection, worst {worst:e}",
+            valid * FEATURE_SIZE
+        );
     }
 
     /// Silence floors at `ln(1e-3)`: the epsilon is *additive* inside the log, not a
