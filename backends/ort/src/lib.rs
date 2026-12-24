@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::{Div, Mul};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use ndarray::{s, Axis};
@@ -479,6 +479,30 @@ pub struct OrtBackend {
     pool: Pool,
 }
 
+/// Pick `<stem>_specialized.onnx` over `<stem>.onnx` when the directory ships one.
+///
+/// A specialized graph is a surgically narrowed copy: equivalent output for the prompt template
+/// the server actually builds, with the data-dependent scatter machinery folded to constants. It
+/// is deliberately opt-in by file presence -- a directory without one behaves exactly as before.
+///
+/// The specialized graph must fail loudly outside its contract rather than return a plausible
+/// wrong vector; the generator in `tools/specialize_graph.py` embeds a guard that does so.
+fn preferred_graph(dir: &Path, stem: &str) -> PathBuf {
+    let specialized = dir.join(format!("{stem}_specialized.onnx"));
+    if specialized.exists() {
+        tracing::info!(
+            "Using the specialized {stem} graph at {}; set TEI_ORT_NO_SPECIALIZED=1 to ignore it",
+            specialized.display()
+        );
+        if std::env::var("TEI_ORT_NO_SPECIALIZED").is_ok_and(|v| v != "0") {
+            tracing::info!("TEI_ORT_NO_SPECIALIZED is set; falling back to {stem}.onnx");
+            return dir.join(format!("{stem}.onnx"));
+        }
+        return specialized;
+    }
+    dir.join(format!("{stem}.onnx"))
+}
+
 impl OrtBackend {
     pub fn new(
         model_path: &Path,
@@ -689,7 +713,11 @@ impl OrtBackend {
                 ),
             }
         } else {
-            let vision_path = graph_dir.join("vision_model.onnx");
+            // A `*_specialized.onnx` sibling is preferred when present. It is the same graph with
+            // the data-dependent placeholder scatter constant-folded away -- the patch positions
+            // are fixed by the prompt template, so `Expand` -> `NonZero` -> `ScatterND` rediscovers
+            // a constant on every request. Output is bit-identical; see docs/GRAPH-SPECIALIZATION.md.
+            let vision_path = preferred_graph(graph_dir, "vision_model");
             let audio_path = graph_dir.join("audio_model.onnx");
 
             let vision = if vision_path.exists() {
