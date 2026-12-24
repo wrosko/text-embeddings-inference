@@ -43,6 +43,24 @@ and the reasoning that produced it:
   `ln(mel + 1e-3)`. Carries the float64 oracle used to prove the residual against the
   OmniDeBERTa fixture is in the fixture, not the port.
 
+
+## The `[EMBED]` token — read this before using the text path
+
+OmniDeBERTa sets `embed_token_pooling: true` / `embed_token_id: 128009`. The sentence
+embedding is the final hidden state **at the `[EMBED]` token**, which the HF
+`OmniDebertaProcessor` inserts at position 1 (`[CLS] [EMBED] ...`).
+
+A plain `tokenizer.json` encode does **not** insert it. When it is absent,
+`(input_ids == 128009).argmax(1)` returns 0 and the model silently pools `[CLS]`
+instead — no error, finite vector, wrong answer. Measured cost: **cos 0.826-0.894**
+against the correct embedding, confirmed against PyTorch to six decimals.
+
+The media sequences here are unaffected: they carry `[EMBED]` explicitly.
+`ref_text.json` in this directory was regenerated **with** the token.
+
+Workaround for a server that tokenizes plainly: `--default-prompt "[EMBED]"` —
+`[EMBED]` is a vocab special token, so a literal prefix encodes to 128009.
+
 ## Regenerating
 
 The fixtures need `transformers>=5.14`, `torch`, `onnxruntime` and network access to the
