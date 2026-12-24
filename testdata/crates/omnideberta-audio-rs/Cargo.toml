@@ -1,0 +1,10 @@
+[package]
+name = "omnideberta-audio"
+version = "0.1.0"
+edition = "2021"
+description = "Bit-faithful Rust reimplementation of the OmniDeBERTa audio log-mel front end"
+license = "MIT"
+
+[dependencies]
+rustfft = "6.2"
+hound = "3.5"

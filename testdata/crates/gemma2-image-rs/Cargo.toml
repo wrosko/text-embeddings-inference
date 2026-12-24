@@ -1,0 +1,18 @@
+[package]
+name = "gemma2-image"
+version = "0.1.0"
+edition = "2021"
+description = "Bit-exact Rust reimplementation of google/embeddinggemma-2 image preprocessing (Gemma4ImageProcessor)"
+license = "Apache-2.0"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.test]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
