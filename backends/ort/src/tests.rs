@@ -272,3 +272,42 @@ fn a_text_only_backend_publishes_no_geometry() {
         Err(BackendError::Inference(_))
     ));
 }
+
+#[test]
+fn a_specialized_graph_is_preferred_when_present_and_can_be_opted_out_of() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("tei-spec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // With only the published graph, that is what is chosen.
+    fs::write(dir.join("vision_model.onnx"), b"").unwrap();
+    assert_eq!(
+        preferred_graph(&dir, "vision_model"),
+        dir.join("vision_model.onnx"),
+        "a directory without a specialized sibling must behave exactly as before"
+    );
+
+    // The specialized sibling wins once it exists.
+    fs::write(dir.join("vision_model_specialized.onnx"), b"").unwrap();
+    assert_eq!(
+        preferred_graph(&dir, "vision_model"),
+        dir.join("vision_model_specialized.onnx")
+    );
+
+    // ...and the escape hatch returns to the published graph. The variable is process-wide,
+    // so set and clear it around the assertion rather than leaving it set for other tests.
+    unsafe { std::env::set_var("TEI_ORT_NO_SPECIALIZED", "1") };
+    let opted_out = preferred_graph(&dir, "vision_model");
+    unsafe { std::env::remove_var("TEI_ORT_NO_SPECIALIZED") };
+    assert_eq!(opted_out, dir.join("vision_model.onnx"));
+
+    // A missing stem still yields the published path, so the caller's `.exists()` check
+    // is what decides, not this helper.
+    assert_eq!(
+        preferred_graph(&dir, "audio_model"),
+        dir.join("audio_model.onnx")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
