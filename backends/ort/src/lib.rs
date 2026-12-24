@@ -68,7 +68,6 @@ fn ort_environment() -> Result<&'static Environment, BackendError> {
 /// media session quietly landing on CPU while the text session held VRAM would be invisible in
 /// every output except the latency.
 fn commit_session(onnx_path: &Path, label: &str) -> Result<Session, BackendError> {
-    #[allow(unused_mut)]
     let mut builder = Session::builder(ort_environment()?)
         .s()?
         .with_intra_threads(num_cpus::get())
@@ -95,6 +94,14 @@ fn commit_session(onnx_path: &Path, label: &str) -> Result<Session, BackendError
             Ok("0") | Ok("false") | Ok("no")
         );
 
+        // The CUDA EP's own options are left at their defaults deliberately. Every one that could
+        // plausibly apply here was measured on both models and none moved the median outside the
+        // run-to-run spread; see the commit that added this note for the numbers. Briefly:
+        // `prefer_nhwc` and `cudnn_conv_algo_search` only touch `Conv` nodes, and the two image
+        // graphs contain none at all (the ViT patch embedding is a `MatMul` on pre-extracted
+        // patches); `use_tf32` left the embeddings bit-identical, i.e. it never engaged; and
+        // `enable_cuda_graph` needs `IoBinding` with stable input *addresses*, which a server that
+        // decodes a different payload per request cannot provide.
         let cuda = ort::ep::CUDA::default().with_device_id(device_id).build();
         let cuda = if required {
             cuda.error_on_failure()
@@ -126,8 +133,16 @@ fn commit_session(onnx_path: &Path, label: &str) -> Result<Session, BackendError
         }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    let _ = label;
+    // `ORT_PROFILE=<dir>` writes one ONNX Runtime profile JSON per graph into `<dir>`, named
+    // after the graph. Off unless asked for: it instruments every node and roughly quadruples
+    // the per-request time, so it is a diagnostic, never a serving configuration.
+    if let Ok(dir) = std::env::var("ORT_PROFILE") {
+        builder = builder.with_profiling(format!("{dir}/{label}")).s()?;
+        tracing::warn!(
+            "`ORT_PROFILE` is set: the {label} graph will write a node-level profile to {dir} and \
+             run considerably slower than it otherwise would."
+        );
+    }
 
     builder.commit_from_file(onnx_path).s()
 }
@@ -1662,7 +1677,23 @@ fn sentence_embedding(outputs: &ort::session::SessionOutputs) -> Result<Vec<f32>
             )))
         }
     };
-    Ok(row.to_vec())
+    // A graph that overflows returns a confident vector of NaNs, which the router would hand to
+    // the client as an embedding and a vector store would happily index. This is not theoretical:
+    // `knowledgator/OmniDeBERTa-100M-A30M-Embedder`'s shipped `*_fp16.onnx` exports do exactly
+    // that on the CUDA execution provider — the half-precision relative-position MatMul in
+    // `encoder/layer.2` overflows to infinity, and everything downstream is NaN. (The same files
+    // are finite on the CPU provider, which computes fp16 ops in float32, so the export alone
+    // does not reveal it; only running it on the device does.) 768 floats is nothing next to a
+    // graph run, so this is checked on every media embedding rather than hoped about.
+    let row = row.to_vec();
+    if let Some(bad) = row.iter().position(|v| !v.is_finite()) {
+        return Err(BackendError::Inference(format!(
+            "the media graph returned a non-finite embedding (element {bad} is {}). This is \
+             usually a float16 export overflowing on the GPU: try `--dtype float32`.",
+            row[bad]
+        )));
+    }
+    Ok(row)
 }
 
 fn insert_pooled_embeddings<T: Copy + Into<f32>>(
