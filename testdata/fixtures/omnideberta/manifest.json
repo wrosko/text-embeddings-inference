@@ -1,0 +1,81 @@
+{
+ "image.png": {
+  "sha256": "1ccd6f17e8a393f74950887092242d17b2650eaec95f5fd9ee276879fd605967"
+ },
+ "audio.wav": {
+  "sha256": "417464234004df88b3a08b0a02dd99952627f11e36c7751bd06d2bb8628baab2"
+ },
+ "image_input_ids": {
+  "shape": [
+   1,
+   261
+  ],
+  "dtype": "i64",
+  "file": "image_input_ids.bin"
+ },
+ "image_attention_mask": {
+  "shape": [
+   1,
+   261
+  ],
+  "dtype": "i64",
+  "file": "image_attention_mask.bin"
+ },
+ "image_pixel_values": {
+  "shape": [
+   1,
+   3,
+   256,
+   256
+  ],
+  "dtype": "f32",
+  "file": "image_pixel_values.bin"
+ },
+ "audio_input_ids": {
+  "shape": [
+   1,
+   55
+  ],
+  "dtype": "i64",
+  "file": "audio_input_ids.bin"
+ },
+ "audio_attention_mask": {
+  "shape": [
+   1,
+   55
+  ],
+  "dtype": "i64",
+  "file": "audio_attention_mask.bin"
+ },
+ "audio_input_features": {
+  "shape": [
+   1,
+   199,
+   128
+  ],
+  "dtype": "f32",
+  "file": "audio_input_features.bin"
+ },
+ "audio_input_features_mask": {
+  "shape": [
+   1,
+   199
+  ],
+  "dtype": "u8",
+  "file": "audio_input_features_mask.bin"
+ },
+ "image_sentence_embedding": {
+  "shape": [
+   768
+  ],
+  "dtype": "f32",
+  "file": "image_sentence_embedding.bin"
+ },
+ "audio_sentence_embedding": {
+  "shape": [
+   768
+  ],
+  "dtype": "f32",
+  "file": "audio_sentence_embedding.bin"
+ }
+}

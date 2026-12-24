@@ -1,0 +1,24 @@
+[package]
+name = "omnideberta-image"
+version = "0.1.0"
+edition = "2021"
+description = "Bit-exact Rust reimplementation of OmniDeBERTa's image preprocessing"
+license = "Apache-2.0"
+
+[features]
+# `compare` pulls in fast_image_resize purely to provide the alternative resize
+# backends used by the parity tests. Production users can switch it off:
+#   omnideberta-image = { version = "0.1", default-features = false }
+# which leaves `image` as the only dependency.
+default = ["compare"]
+compare = ["dep:fast_image_resize"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+fast_image_resize = { version = "6", optional = true }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.test]
+opt-level = 2

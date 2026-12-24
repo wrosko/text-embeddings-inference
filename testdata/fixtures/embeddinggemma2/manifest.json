@@ -1,0 +1,98 @@
+{
+ "image.png": {
+  "sha256": "1ccd6f17e8a393f74950887092242d17b2650eaec95f5fd9ee276879fd605967"
+ },
+ "audio.wav": {
+  "sha256": "417464234004df88b3a08b0a02dd99952627f11e36c7751bd06d2bb8628baab2"
+ },
+ "image_input_ids": {
+  "shape": [
+   1,
+   264
+  ],
+  "dtype": "i64",
+  "file": "image_input_ids.bin"
+ },
+ "image_attention_mask": {
+  "shape": [
+   1,
+   264
+  ],
+  "dtype": "i64",
+  "file": "image_attention_mask.bin"
+ },
+ "image_pixel_values": {
+  "shape": [
+   1,
+   2520,
+   768
+  ],
+  "dtype": "f32",
+  "file": "image_pixel_values.bin"
+ },
+ "image_image_position_ids": {
+  "shape": [
+   1,
+   2520,
+   2
+  ],
+  "dtype": "i64",
+  "file": "image_image_position_ids.bin"
+ },
+ "audio_input_ids": {
+  "shape": [
+   1,
+   54
+  ],
+  "dtype": "i64",
+  "file": "audio_input_ids.bin"
+ },
+ "audio_attention_mask": {
+  "shape": [
+   1,
+   54
+  ],
+  "dtype": "i64",
+  "file": "audio_attention_mask.bin"
+ },
+ "audio_input_features": {
+  "shape": [
+   1,
+   199,
+   128
+  ],
+  "dtype": "f32",
+  "file": "audio_input_features.bin"
+ },
+ "audio_input_features_mask": {
+  "shape": [
+   1,
+   199
+  ],
+  "dtype": "u8",
+  "file": "audio_input_features_mask.bin"
+ },
+ "image_sentence_embedding": {
+  "shape": [
+   768
+  ],
+  "dtype": "f32",
+  "file": "image_sentence_embedding.bin"
+ },
+ "audio_sentence_embedding": {
+  "shape": [
+   768
+  ],
+  "dtype": "f32",
+  "file": "audio_sentence_embedding.bin"
+ },
+ "_notes": {
+  "model": "google/embeddinggemma-2",
+  "source_image": "384x256 RGB",
+  "patch_grid": "60 x 39 real = 2340, padded to 2520 with position_ids == -1",
+  "soft_tokens": "image 260 (2340 / 3x3 pooling), audio 50",
+  "image_ids": "[2]bos [255999]boi [258880]x260 [258882]eoi [1]eos = 264",
+  "audio_ids": "[2]bos [256000]boa [258881]x50 [258883]eoa [1]eos = 54",
+  "pixel_values": "rescale 1/255 only, NO mean/std normalization"
+ }
+}
