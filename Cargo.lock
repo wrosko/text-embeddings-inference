@@ -4845,6 +4845,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "text-embeddings-backend-core",
+ "text-embeddings-backend-media",
  "thiserror 1.0.69",
  "tokenizers",
  "tracing",
@@ -4861,21 +4862,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "text-embeddings-backend-media"
+version = "1.10.1"
+dependencies = [
+ "hound",
+ "image",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "text-embeddings-backend-core",
+]
+
+[[package]]
 name = "text-embeddings-backend-ort"
 version = "1.10.1"
 dependencies = [
  "anyhow",
- "hound",
- "image",
  "ndarray",
  "nohash-hasher",
  "num_cpus",
  "ort",
  "ort-sys",
- "rustfft",
  "serde",
  "serde_json",
  "text-embeddings-backend-core",
+ "text-embeddings-backend-media",
  "thiserror 1.0.69",
  "tracing",
 ]

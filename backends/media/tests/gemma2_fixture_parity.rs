@@ -35,8 +35,8 @@ fn pixel_values_and_position_ids_are_bit_identical() {
     };
 
     let bytes = std::fs::read(dir.join("image.png")).expect("image.png");
-    let cfg = text_embeddings_backend_ort::media::gemma2_image::ImageConfig::default();
-    let got = text_embeddings_backend_ort::media::gemma2_image::preprocess_image(&bytes, &cfg)
+    let cfg = text_embeddings_backend_media::gemma2_image::ImageConfig::default();
+    let got = text_embeddings_backend_media::gemma2_image::preprocess_image(&bytes, &cfg)
         .expect("preprocesses");
 
     assert_eq!((got.resized_width, got.resized_height), (960, 624));

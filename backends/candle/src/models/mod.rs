@@ -7,7 +7,7 @@ extern crate intel_mkl_src;
 use crate::layers::RopeParameters;
 use candle::{Result, Tensor};
 use serde::Deserialize;
-use text_embeddings_backend_core::Batch;
+use text_embeddings_backend_core::{Batch, MediaGeometry};
 
 mod bert;
 mod debertav2;
@@ -15,6 +15,8 @@ mod dense;
 mod distilbert;
 mod embedding_gemma2;
 mod gemma3;
+mod gemma4_audio;
+mod gemma4_vision;
 mod gte;
 mod jina;
 mod jina_code;
@@ -133,6 +135,41 @@ impl RopeParametersByAttention {
     }
 }
 
+/// One media payload after preprocessing: the placeholder-framed prompt plus the encoder's input
+/// tensors, exactly as the model's processor would hand them to `forward`.
+///
+/// Public so that a caller holding already-prepared tensors (the fixture tests, a different
+/// front end) can drive the towers without going through the byte decoders.
+#[derive(Debug)]
+pub enum PreparedMedia {
+    Image {
+        /// `<bos> <boi> <image> x n <eoi> <eos>`.
+        input_ids: Vec<u32>,
+        /// `(1, max_patches, patch_size^2 * 3)` `f32` in `[0, 1]`, padding rows zero.
+        pixel_values: Tensor,
+        /// `(1, max_patches, 2)` `i64` `(x, y)` patch positions, padding rows `(-1, -1)`.
+        position_ids: Tensor,
+    },
+    Audio {
+        /// `<bos> <boa> <audio> x n <eoa> <eos>`.
+        input_ids: Vec<u32>,
+        /// `(1, frames, mel)` `f32` log-mel features.
+        input_features: Tensor,
+        /// `(1, frames)`, non-zero for a real frame.
+        features_mask: Tensor,
+    },
+}
+
+impl PreparedMedia {
+    pub fn input_ids(&self) -> &[u32] {
+        match self {
+            PreparedMedia::Image { input_ids, .. } | PreparedMedia::Audio { input_ids, .. } => {
+                input_ids
+            }
+        }
+    }
+}
+
 pub(crate) trait Model {
     fn is_padded(&self) -> bool;
 
@@ -142,5 +179,16 @@ pub(crate) trait Model {
 
     fn predict(&self, _batch: Batch) -> Result<Tensor> {
         candle::bail!("`predict` is not implemented for this model");
+    }
+
+    /// How this model's processor turns a media payload into placeholder tokens, or `None` when
+    /// it has no media encoder loaded.
+    fn media_geometry(&self) -> Option<MediaGeometry> {
+        None
+    }
+
+    /// Pooled embeddings `(num_items, embedding_dim)` for a batch of prepared media items.
+    fn embed_media(&self, _items: &[PreparedMedia]) -> Result<Tensor> {
+        candle::bail!("`embed_media` is not implemented for this model");
     }
 }
