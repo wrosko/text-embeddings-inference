@@ -18,8 +18,10 @@ use text_embeddings_backend_core::{
     MAX_MEDIA_ITEMS_PER_REQUEST,
 };
 
-pub mod media;
-use crate::media::{gemma2_image, MediaTokens};
+use media::{gemma2_image, MediaTokenIds, MediaTokens};
+/// Media (image / audio) preprocessing, shared with the candle backend. Re-exported under the
+/// name the rest of this crate has always used.
+pub use text_embeddings_backend_media as media;
 
 #[cfg(test)]
 mod tests;
@@ -342,6 +344,22 @@ impl Config {
     /// The end-of-audio id under either spelling.
     pub fn resolved_eoa_token_id(&self) -> Option<usize> {
         self.eoa_token_id.or(self.eoa_token_index)
+    }
+
+    /// The media placeholder ids `config.json` carries, in the backend-neutral shape
+    /// [`MediaTokens::resolve`] cross-checks against the tokenizer files.
+    pub fn media_token_ids(&self) -> MediaTokenIds {
+        MediaTokenIds {
+            bos: self.resolved_bos_token_id(),
+            eos: self.resolved_eos_token_id(),
+            embed: self.embed_token_id,
+            boi: self.boi_token_id,
+            eoi: self.eoi_token_id,
+            image: self.image_token_id,
+            boa: self.boa_token_id,
+            eoa: self.resolved_eoa_token_id(),
+            audio: self.audio_token_id,
+        }
     }
 
     /// Number of layers, key/value heads, and head size of the `past_key_values` inputs
@@ -745,7 +763,7 @@ impl OrtBackend {
                 }
             }
 
-            let tokens = MediaTokens::resolve(model_path, &config, &geometry)?;
+            let tokens = MediaTokens::resolve(model_path, &config.media_token_ids(), &geometry)?;
             (Some(media_graphs), Some(tokens), Some(geometry))
         } else {
             (None, None, None)

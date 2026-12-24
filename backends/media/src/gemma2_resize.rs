@@ -38,7 +38,8 @@
 //!   largest tap still fits in `int16` (see [`weights_precision`]);
 //! * integer accumulate, then `clamp((acc + (1 << (p-1))) >> p, 0, 255)`.
 //!
-//! Every one of those choices was verified against the fixture; see `tests/parity.rs`,
+//! Every one of those choices was verified against the fixture; see
+//! `tests/gemma2_fixture_parity.rs`,
 //! which also reports the error of the alternatives that were tried and rejected.
 
 /// Pillow / ATen-antialias cubic coefficient. The non-antialias `upsample_bicubic2d`

@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
 use crate::layers::{apply_rotary, get_inv_freqs, HiddenAct, Linear, RMSNorm};
-use crate::models::{AttentionType, Model, RopeParametersByAttention};
+use crate::models::gemma4_audio::{Gemma4AudioConfig, Gemma4AudioTower};
+use crate::models::gemma4_vision::{Gemma4VisionConfig, Gemma4VisionTower};
+use crate::models::{AttentionType, Model, PreparedMedia, RopeParametersByAttention};
 
 use candle::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::{Embedding, Module, VarBuilder};
 use serde::Deserialize;
-use text_embeddings_backend_core::{Batch, ModelType, Pool};
+use text_embeddings_backend_core::{Batch, MediaGeometry, ModelType, Pool};
 
 // NOTE: Defaults applied by `transformers` to the full attention layers when `per_layer_config` is
 // not explicitly set, see `EmbeddingGemma2TextConfig.__post_init__`
@@ -60,6 +62,15 @@ pub struct EmbeddingGemma2TextConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct EmbeddingGemma2Config {
     pub text_config: EmbeddingGemma2TextConfig,
+    // NOTE: The multimodal half of the checkpoint. `google/embeddinggemma-2` ships a Gemma 4
+    // vision tower and audio tower whose soft tokens are substituted for the `image_token_id` /
+    // `audio_token_id` placeholders before the text stack runs; all of these are optional so a
+    // text-only export of the same architecture still loads
+    pub vision_config: Option<Gemma4VisionConfig>,
+    pub audio_config: Option<Gemma4AudioConfig>,
+    pub image_token_id: Option<u32>,
+    pub audio_token_id: Option<u32>,
+    pub vision_soft_tokens_per_image: Option<usize>,
 }
 
 impl EmbeddingGemma2TextConfig {
@@ -704,6 +715,193 @@ impl RotaryEmbedding {
     }
 }
 
+// `EmbeddingGemma2MultimodalEmbedder`: an unweighted RMSNorm over the encoder's features followed
+// by a projection into the text hidden size. Shared shape for both modalities.
+struct MultimodalEmbedder {
+    norm: RMSNorm,
+    projection: Linear,
+
+    span: tracing::Span,
+}
+
+impl MultimodalEmbedder {
+    fn load(vb: VarBuilder, in_features: usize, out_features: usize, eps: f32) -> Result<Self> {
+        Ok(Self {
+            norm: RMSNorm::new(Tensor::ones(in_features, vb.dtype(), vb.device())?, eps),
+            projection: Linear::new(
+                vb.pp("embedding_projection")
+                    .get((out_features, in_features), "weight")?,
+                None,
+                None,
+            ),
+            span: tracing::span!(tracing::Level::TRACE, "multimodal_embedder"),
+        })
+    }
+
+    fn forward(&self, features: &Tensor) -> Result<Tensor> {
+        let _enter = self.span.enter();
+        let (normed, _) = self.norm.forward(features, None)?;
+        self.projection.forward(&normed)
+    }
+}
+
+// One encoder with its embedder and the placeholder id its soft tokens replace
+struct VisionBranch {
+    tower: Gemma4VisionTower,
+    embedder: MultimodalEmbedder,
+    token_id: u32,
+    geometry: MediaGeometry,
+}
+
+struct AudioBranch {
+    tower: Gemma4AudioTower,
+    embedder: MultimodalEmbedder,
+    token_id: u32,
+}
+
+pub(crate) struct EmbeddingGemma2Media {
+    vision: Option<VisionBranch>,
+    audio: Option<AudioBranch>,
+}
+
+impl EmbeddingGemma2Media {
+    // NOTE: A tower is loaded when `config.json` describes it, names its placeholder token and
+    // the checkpoint actually carries its weights, so a text-only export of the same
+    // architecture loads as before and simply reports no media support
+    pub(crate) fn load(
+        vb: VarBuilder,
+        config: &EmbeddingGemma2Config,
+        text_hidden_size: usize,
+    ) -> Result<Option<Self>> {
+        let vision = match (&config.vision_config, config.image_token_id) {
+            (Some(vision_config), Some(token_id))
+                if vb.contains_tensor("vision_tower.patch_embedder.input_proj.weight") =>
+            {
+                let geometry = match config.vision_soft_tokens_per_image {
+                    Some(max_soft_tokens) => MediaGeometry::EmbeddingGemma2 {
+                        patch_size: vision_config.patch_size,
+                        pooling_kernel_size: vision_config.pooling_kernel_size,
+                        max_soft_tokens,
+                    },
+                    None => candle::bail!(
+                        "`vision_soft_tokens_per_image` is missing from `config.json`, so the \
+                         image token budget cannot be derived"
+                    ),
+                };
+                tracing::info!("Loading the EmbeddingGemma2 vision tower");
+                Some(VisionBranch {
+                    tower: Gemma4VisionTower::load(vb.pp("vision_tower"), vision_config)?,
+                    embedder: MultimodalEmbedder::load(
+                        vb.pp("embed_vision"),
+                        vision_config.hidden_size,
+                        text_hidden_size,
+                        vision_config.rms_norm_eps,
+                    )?,
+                    token_id,
+                    geometry,
+                })
+            }
+            _ => None,
+        };
+        let audio = match (&config.audio_config, config.audio_token_id) {
+            (Some(audio_config), Some(token_id))
+                if vb.contains_tensor(
+                    "audio_tower.subsample_conv_projection.input_proj_linear.weight",
+                ) =>
+            {
+                tracing::info!("Loading the EmbeddingGemma2 audio tower");
+                Some(AudioBranch {
+                    tower: Gemma4AudioTower::load(vb.pp("audio_tower"), audio_config)?,
+                    embedder: MultimodalEmbedder::load(
+                        vb.pp("embed_audio"),
+                        audio_config.output_dim(),
+                        text_hidden_size,
+                        audio_config.rms_norm_eps,
+                    )?,
+                    token_id,
+                })
+            }
+            _ => None,
+        };
+        if vision.is_none() && audio.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self { vision, audio }))
+    }
+
+    pub(crate) fn geometry(&self) -> Option<MediaGeometry> {
+        self.vision.as_ref().map(|vision| vision.geometry)
+    }
+
+    // NOTE: Stage 1 of a media forward, shared by the padded and the unpadded text stacks: runs
+    // each item's encoder and embedder, and checks that the soft-token count matches the
+    // placeholder run of the item's prompt. Returns one `(num_soft_tokens, hidden_size)` tensor
+    // per item in `dtype`, and the placeholder id each item's soft tokens replace
+    pub(crate) fn encode(
+        &self,
+        items: &[PreparedMedia],
+        dtype: DType,
+    ) -> Result<(Vec<Tensor>, Vec<u32>)> {
+        let mut soft_tokens = Vec::with_capacity(items.len());
+        let mut placeholder_ids = Vec::with_capacity(items.len());
+        for item in items {
+            let (input_ids, token_id, features) = match item {
+                PreparedMedia::Image {
+                    input_ids,
+                    pixel_values,
+                    position_ids,
+                } => {
+                    let branch = match &self.vision {
+                        Some(branch) => branch,
+                        None => candle::bail!("this checkpoint carries no vision tower"),
+                    };
+                    let mut features = branch.tower.forward(pixel_values, position_ids)?;
+                    if features.len() != 1 {
+                        candle::bail!(
+                            "a media item carries exactly one image, got {}",
+                            features.len()
+                        );
+                    }
+                    let features = branch.embedder.forward(&features.remove(0))?;
+                    (input_ids, branch.token_id, features)
+                }
+                PreparedMedia::Audio {
+                    input_ids,
+                    input_features,
+                    features_mask,
+                } => {
+                    let branch = match &self.audio {
+                        Some(branch) => branch,
+                        None => candle::bail!("this checkpoint carries no audio tower"),
+                    };
+                    let mut features = branch.tower.forward(input_features, features_mask)?;
+                    if features.len() != 1 {
+                        candle::bail!(
+                            "a media item carries exactly one clip, got {}",
+                            features.len()
+                        );
+                    }
+                    let features = branch.embedder.forward(&features.remove(0))?;
+                    (input_ids, branch.token_id, features)
+                }
+            };
+            // The encoder emits one row per soft token; a disagreement with the prompt would
+            // otherwise be scattered silently into the wrong positions
+            let placeholders = input_ids.iter().filter(|&&id| id == token_id).count();
+            if placeholders != features.dim(0)? {
+                candle::bail!(
+                    "the encoder returned {} soft tokens but the prompt carries {placeholders} \
+                     placeholders",
+                    features.dim(0)?
+                );
+            }
+            soft_tokens.push(features.to_dtype(dtype)?);
+            placeholder_ids.push(token_id);
+        }
+        Ok((soft_tokens, placeholder_ids))
+    }
+}
+
 pub struct EmbeddingGemma2Model {
     embed_tokens: Embedding,
     embed_scale: f64,
@@ -715,6 +913,8 @@ pub struct EmbeddingGemma2Model {
     rotary_full: RotaryEmbedding,
     rotary_sliding: RotaryEmbedding,
     sliding_window: usize,
+
+    media: Option<EmbeddingGemma2Media>,
 
     pad_token_id: u32,
     pool: Pool,
@@ -743,6 +943,7 @@ impl EmbeddingGemma2Model {
             );
         }
 
+        let model_config = config;
         let config = &config.text_config;
         if config.layer_types.len() != config.num_hidden_layers {
             candle::bail!(
@@ -752,7 +953,7 @@ impl EmbeddingGemma2Model {
             );
         }
 
-        // NOTE: Only the text tower is loaded, the vision and audio towers are ignored
+        let media = EmbeddingGemma2Media::load(vb.clone(), model_config, config.hidden_size)?;
         let vb = vb.pp("language_model");
 
         let embed_tokens = Embedding::new(
@@ -793,6 +994,7 @@ impl EmbeddingGemma2Model {
             rotary_full,
             rotary_sliding,
             sliding_window: config.sliding_window,
+            media,
             pad_token_id: config.pad_token_id,
             pool,
             dtype: vb.dtype(),
@@ -829,7 +1031,29 @@ impl EmbeddingGemma2Model {
         let input_ids = Tensor::from_vec(input_ids, shape, &self.device)?;
         let position_ids = Tensor::from_vec(position_ids, shape, &self.device)?;
 
-        let padding_bias = padding_bias(&input_lengths, max_length, self.dtype, &self.device)?;
+        let inputs_embeds = (self.embed_tokens.forward(&input_ids)? * self.embed_scale)?;
+        self.forward_embeds(
+            inputs_embeds,
+            &position_ids,
+            &input_lengths,
+            &batch.pooled_indices,
+            &batch.raw_indices,
+        )
+    }
+
+    // NOTE: The text stack from the (possibly media-spliced) input embeddings on. `inputs_embeds`
+    // is `(batch_size, max_length, hidden_size)` and `position_ids` `(batch_size, max_length)`
+    fn forward_embeds(
+        &self,
+        inputs_embeds: Tensor,
+        position_ids: &Tensor,
+        input_lengths: &[usize],
+        pooled_indices: &[u32],
+        raw_indices: &[u32],
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        let max_length = inputs_embeds.dim(1)?;
+
+        let padding_bias = padding_bias(input_lengths, max_length, self.dtype, &self.device)?;
         let full_plan = AttentionPlan::new(
             padding_bias.clone(),
             max_length,
@@ -845,10 +1069,9 @@ impl EmbeddingGemma2Model {
             &self.device,
         )?;
 
-        let (cos_full, sin_full) = self.rotary_full.cos_sin(&position_ids, self.dtype)?;
-        let (cos_sliding, sin_sliding) = self.rotary_sliding.cos_sin(&position_ids, self.dtype)?;
+        let (cos_full, sin_full) = self.rotary_full.cos_sin(position_ids, self.dtype)?;
+        let (cos_sliding, sin_sliding) = self.rotary_sliding.cos_sin(position_ids, self.dtype)?;
 
-        let inputs_embeds = (self.embed_tokens.forward(&input_ids)? * self.embed_scale)?;
         let mut hidden_states = inputs_embeds.clone();
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -869,12 +1092,11 @@ impl EmbeddingGemma2Model {
             .forward(&outputs)?
             .to_dtype(DType::F32)?;
 
-        let has_pooling_requests = !batch.pooled_indices.is_empty();
-        let has_raw_requests = !batch.raw_indices.is_empty();
+        let has_pooling_requests = !pooled_indices.is_empty();
+        let has_raw_requests = !raw_indices.is_empty();
 
         let pooled_embeddings = if has_pooling_requests {
-            let results = batch
-                .pooled_indices
+            let results = pooled_indices
                 .iter()
                 .map(|&i| {
                     let i = i as usize;
@@ -894,8 +1116,7 @@ impl EmbeddingGemma2Model {
         };
 
         let raw_embeddings = if has_raw_requests {
-            let results = batch
-                .raw_indices
+            let results = raw_indices
                 .iter()
                 .map(|&i| {
                     let i = i as usize;
@@ -911,6 +1132,84 @@ impl EmbeddingGemma2Model {
     }
 }
 
+impl EmbeddingGemma2Model {
+    // NOTE: Runs each item's encoder, substitutes the soft tokens for the placeholder ids and
+    // runs the text stack over the result, as `EmbeddingGemma2Model.forward` does with
+    // `masked_scatter`. Items are ragged: the sequences are right-padded to the longest one and
+    // the soft tokens are scattered by their flat `(batch_size * max_length)` row index, so an
+    // item's placeholders may sit anywhere in its sequence and the batch may mix modalities
+    pub fn forward_media(&self, items: &[PreparedMedia]) -> Result<Tensor> {
+        let _enter = self.span.enter();
+
+        let media = match &self.media {
+            Some(media) => media,
+            None => candle::bail!("this checkpoint carries no vision or audio tower"),
+        };
+        if items.is_empty() {
+            candle::bail!("`forward_media` was given no items");
+        }
+
+        // Stage 1: the encoders, one `(num_soft_tokens, hidden_size)` per item
+        let (soft_tokens, placeholder_ids) = media.encode(items, self.dtype)?;
+
+        // Stage 2: the padded token batch, with the placeholder rows zeroed and the soft tokens
+        // added in their place through one `index_add` over the flat row layout
+        let batch_size = items.len();
+        let input_lengths: Vec<usize> = items.iter().map(|item| item.input_ids().len()).collect();
+        let max_length = *input_lengths.iter().max().unwrap_or(&0);
+        let shape = (batch_size, max_length);
+
+        let elems = batch_size * max_length;
+        let mut input_ids = Vec::with_capacity(elems);
+        let mut position_ids = Vec::with_capacity(elems);
+        let mut keep = Vec::with_capacity(elems);
+        let mut scatter_indices = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let ids = item.input_ids();
+            for (j, &id) in ids.iter().enumerate() {
+                let is_placeholder = id == placeholder_ids[i];
+                input_ids.push(id);
+                position_ids.push(j as u32);
+                keep.push(if is_placeholder { 0.0f32 } else { 1.0 });
+                if is_placeholder {
+                    scatter_indices.push((i * max_length + j) as u32);
+                }
+            }
+            for _ in ids.len()..max_length {
+                input_ids.push(self.pad_token_id);
+                position_ids.push(0);
+                keep.push(1.0);
+            }
+        }
+
+        let input_ids = Tensor::from_vec(input_ids, shape, &self.device)?;
+        let position_ids = Tensor::from_vec(position_ids, shape, &self.device)?;
+        let keep = Tensor::from_vec(keep, (elems, 1), &self.device)?.to_dtype(self.dtype)?;
+        let n_scatter = scatter_indices.len();
+        let scatter_indices = Tensor::from_vec(scatter_indices, n_scatter, &self.device)?;
+
+        let hidden_size = self.embed_tokens.hidden_size();
+        let inputs_embeds = (self.embed_tokens.forward(&input_ids)? * self.embed_scale)?
+            .reshape((elems, hidden_size))?
+            .broadcast_mul(&keep)?
+            .index_add(&scatter_indices, &Tensor::cat(&soft_tokens, 0)?, 0)?
+            .reshape((batch_size, max_length, hidden_size))?;
+
+        let pooled_indices: Vec<u32> = (0..batch_size as u32).collect();
+        let (pooled, _) = self.forward_embeds(
+            inputs_embeds,
+            &position_ids,
+            &input_lengths,
+            &pooled_indices,
+            &[],
+        )?;
+        match pooled {
+            Some(pooled) => Ok(pooled),
+            None => candle::bail!("the text stack returned no pooled embeddings"),
+        }
+    }
+}
+
 impl Model for EmbeddingGemma2Model {
     fn is_padded(&self) -> bool {
         true
@@ -918,5 +1217,13 @@ impl Model for EmbeddingGemma2Model {
 
     fn embed(&self, batch: Batch) -> Result<(Option<Tensor>, Option<Tensor>)> {
         self.forward(batch)
+    }
+
+    fn media_geometry(&self) -> Option<MediaGeometry> {
+        self.media.as_ref().and_then(|media| media.geometry())
+    }
+
+    fn embed_media(&self, items: &[PreparedMedia]) -> Result<Tensor> {
+        self.forward_media(items)
     }
 }
