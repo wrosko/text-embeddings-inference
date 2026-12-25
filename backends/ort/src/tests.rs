@@ -309,5 +309,14 @@ fn a_specialized_graph_is_preferred_when_present_and_can_be_opted_out_of() {
         dir.join("audio_model.onnx")
     );
 
+    // The audio stem behaves the same way, independently of the vision one: a directory may
+    // ship a specialized graph for one modality and only the published graph for the other.
+    fs::write(dir.join("audio_model.onnx"), b"").unwrap();
+    fs::write(dir.join("audio_model_specialized.onnx"), b"").unwrap();
+    assert_eq!(
+        preferred_graph(&dir, "audio_model"),
+        dir.join("audio_model_specialized.onnx")
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
