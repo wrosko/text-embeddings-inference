@@ -32,7 +32,8 @@ use crate::models::{
     DistilBertConfig, DistilBertModel, EmbeddingGemma2Config, EmbeddingGemma2Model, GTEConfig,
     GTEModel, Gemma3Config, Gemma3Model, JinaBertModel, JinaCodeBertModel, LlamaConfig,
     MPNetConfig, MPNetModel, MistralConfig, Model, ModernBertConfig, ModernBertModel,
-    NomicBertModel, NomicConfig, Pplx1Config, Pplx1Model, Qwen2Config, Qwen3Config, Qwen3Model,
+    NomicBertModel, NomicConfig, OmniDebertaConfig, OmniDebertaModel, Pplx1Config, Pplx1Model,
+    Qwen2Config, Qwen3Config, Qwen3Model,
 };
 #[cfg(feature = "cuda")]
 use crate::models::{
@@ -149,6 +150,8 @@ enum Config {
     ModernBert(ModernBertConfig),
     #[serde(rename(deserialize = "nomic_bert"))]
     NomicBert(NomicConfig),
+    #[serde(rename(deserialize = "omni_deberta"))]
+    OmniDeberta(OmniDebertaConfig),
     #[allow(dead_code)] // NOTE: As it's only used when `cuda` feature is enabled
     Qwen2(Qwen2Config),
     Qwen3(Qwen3Config),
@@ -322,6 +325,12 @@ impl CandleBackend {
                 tracing::info!("Starting DebertaV2 model on {:?}", device);
                 Ok(Box::new(DebertaV2Model::load(vb, &config, model_type).s()?))
             }
+            (Config::OmniDeberta(config), Device::Cpu | Device::Metal(_)) => {
+                tracing::info!("Starting OmniDeBERTa model on {:?}", device);
+                Ok(Box::new(
+                    OmniDebertaModel::load(vb, &config, model_type).s()?,
+                ))
+            }
             (
                 Config::Camembert(config) | Config::Roberta(config) | Config::XlmRoberta(config),
                 Device::Cpu | Device::Metal(_),
@@ -466,6 +475,17 @@ impl CandleBackend {
             (Config::DebertaV2(config), Device::Cuda(_)) => {
                 tracing::info!("Starting DebertaV2 model on {:?}", device);
                 Ok(Box::new(DebertaV2Model::load(vb, &config, model_type).s()?))
+            }
+            // NOTE: no flash-attention variant. OmniDeBERTa's disentangled attention adds a
+            // dense `[batch, heads, len, len]` bias to the scores, which neither FA2's API nor
+            // `candle-flash-attn` accepts, so the bias is materialized and fed to a plain
+            // attention on every device.
+            #[cfg(feature = "cuda")]
+            (Config::OmniDeberta(config), Device::Cuda(_)) => {
+                tracing::info!("Starting OmniDeBERTa model on {:?}", device);
+                Ok(Box::new(
+                    OmniDebertaModel::load(vb, &config, model_type).s()?,
+                ))
             }
             #[cfg(feature = "cuda")]
             (Config::DistilBert(config), Device::Cuda(_)) => {
