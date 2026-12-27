@@ -1315,7 +1315,16 @@ impl OmniDebertaModel {
         let pooled = self.pooler.forward(&pooled)?;
         let normalized = {
             let pooled = pooled.to_dtype(DType::F32)?;
-            let norm = pooled.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
+            // A zero projection would divide by zero and poison the row with NaN, and the
+            // router's own guard cannot undo that: it returns early on a zero norm, and
+            // `NaN == 0.0` is false, so a NaN produced here passes straight through it.
+            // Flooring the norm at the smallest normal f32 leaves a zero vector zero and is
+            // bit-exact for every norm a real embedding produces.
+            let norm = pooled
+                .sqr()?
+                .sum_keepdim(D::Minus1)?
+                .sqrt()?
+                .maximum(f32::MIN_POSITIVE)?;
             pooled.broadcast_div(&norm)?
         };
         normalized.to_dtype(pooled.dtype())
