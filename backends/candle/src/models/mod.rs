@@ -142,8 +142,14 @@ impl RopeParametersByAttention {
 ///
 /// Public so that a caller holding already-prepared tensors (the fixture tests, a different
 /// front end) can drive the towers without going through the byte decoders.
+///
+/// The *image* layouts are per-family, because the two vision towers take genuinely different
+/// inputs: EmbeddingGemma 2 wants patches already flattened and placed, OmniDeBERTa wants the
+/// whole resized square and cuts the patches itself. Audio is one variant because both families
+/// read the same `(1, frames, mel)` log-mel features from `media::prepare_audio`.
 #[derive(Debug)]
 pub enum PreparedMedia {
+    /// EmbeddingGemma 2: pre-flattened, pre-placed patches.
     Image {
         /// `<bos> <boi> <image> x n <eoi> <eos>`.
         input_ids: Vec<u32>,
@@ -152,8 +158,16 @@ pub enum PreparedMedia {
         /// `(1, max_patches, 2)` `i64` `(x, y)` patch positions, padding rows `(-1, -1)`.
         position_ids: Tensor,
     },
+    /// OmniDeBERTa: the whole image, resized to a fixed square. There is no padded patch axis and
+    /// no position ids — the stem cuts the grid and adds its own row and column embeddings.
+    OmniDebertaImage {
+        /// `[CLS] [EMBED] [IMG] <image> x n [/IMG] [SEP]`.
+        input_ids: Vec<u32>,
+        /// `(images, 3, image_size, image_size)` `f32` NCHW, normalized by the image processor.
+        pixel_values: Tensor,
+    },
     Audio {
-        /// `<bos> <boa> <audio> x n <eoa> <eos>`.
+        /// `<bos> <boa> <audio> x n <eoa> <eos>`, or OmniDeBERTa's `[EMBED]`-carrying framing.
         input_ids: Vec<u32>,
         /// `(1, frames, mel)` `f32` log-mel features.
         input_features: Tensor,
@@ -165,9 +179,9 @@ pub enum PreparedMedia {
 impl PreparedMedia {
     pub fn input_ids(&self) -> &[u32] {
         match self {
-            PreparedMedia::Image { input_ids, .. } | PreparedMedia::Audio { input_ids, .. } => {
-                input_ids
-            }
+            PreparedMedia::Image { input_ids, .. }
+            | PreparedMedia::OmniDebertaImage { input_ids, .. }
+            | PreparedMedia::Audio { input_ids, .. } => input_ids,
         }
     }
 }

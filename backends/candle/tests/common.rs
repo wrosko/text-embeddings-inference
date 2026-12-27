@@ -283,6 +283,9 @@ pub fn cosine_matcher() -> YamlMatcher<SnapshotEmbeddings> {
     YamlMatcher::new()
 }
 
+/// NOTE: not every test binary tokenizes — the media tests drive prepared tensors and raw bytes —
+/// so this follows the same `allow` the other partially-used helpers here carry.
+#[allow(dead_code)]
 pub fn load_tokenizer(model_root: &Path) -> Result<Tokenizer> {
     // Load tokenizer
     let tokenizer_path = model_root.join("tokenizer.json");

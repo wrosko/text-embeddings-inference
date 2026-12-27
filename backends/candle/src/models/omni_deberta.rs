@@ -27,11 +27,11 @@ use candle::{DType, Device, Module, Result, Tensor, D};
 use candle_nn::{Embedding, VarBuilder};
 use serde::Deserialize;
 
-use text_embeddings_backend_core::{Batch, ModelType, Pool};
+use text_embeddings_backend_core::{Batch, MediaGeometry, ModelType, Pool};
 
 use crate::layers::{LayerNorm, Linear};
 use crate::models::debertav2::make_log_bucket_position;
-use crate::models::Model;
+use crate::models::{Model, PreparedMedia};
 
 /// Rows of `modality_embeddings`, and the order of the feed-forward experts in a layer.
 const TEXT: u32 = 0;
@@ -1148,7 +1148,7 @@ impl OmniDebertaModel {
     /// its last patch, so positions stay unique inside a sequence.
     fn positions_2d(&self, modality_ids: &[u32], batch: usize, len: usize) -> Option<Vec<i64>> {
         if self.config.relative_2d_layers.is_empty()
-            || !modality_ids.iter().any(|id| *id == IMAGE)
+            || !modality_ids.contains(&IMAGE)
         {
             return None;
         }
@@ -1198,9 +1198,9 @@ impl OmniDebertaModel {
         for sequence in 0..batch {
             let range = sequence * len..(sequence + 1) * len;
             let ids = &modality_ids[range.clone()];
-            let medium = if ids.iter().any(|id| *id == IMAGE) {
+            let medium = if ids.contains(&IMAGE) {
                 IMAGE
-            } else if ids.iter().any(|id| *id == AUDIO) {
+            } else if ids.contains(&AUDIO) {
                 AUDIO
             } else {
                 TEXT
@@ -1444,6 +1444,44 @@ impl OmniDebertaModel {
         let positions = self.pool_positions(input_ids, 1, len);
         self.pool(&hidden_states, &positions)
     }
+
+    /// Pooled embeddings `(items, projection_dim)` for prepared media payloads.
+    ///
+    /// Each item is encoded on its own rather than padded into one batch: the sequences differ in
+    /// length (an image is a fixed 261 ids, a clip whatever its duration needs), and padding them
+    /// together would only grow the `[len, len]` disentangled bias every layer materializes.
+    fn forward_media(&self, items: &[PreparedMedia]) -> Result<Tensor> {
+        let pooled = items
+            .iter()
+            .map(|item| match item {
+                PreparedMedia::OmniDebertaImage {
+                    input_ids,
+                    pixel_values,
+                } => self.forward_media_inputs(
+                    input_ids,
+                    &MediaInputs::Image {
+                        pixel_values: pixel_values.clone(),
+                    },
+                ),
+                PreparedMedia::Audio {
+                    input_ids,
+                    input_features,
+                    features_mask,
+                } => self.forward_media_inputs(
+                    input_ids,
+                    &MediaInputs::Audio {
+                        input_features: input_features.clone(),
+                        features_mask: features_mask.clone(),
+                    },
+                ),
+                PreparedMedia::Image { .. } => candle::bail!(
+                    "OmniDeBERTa takes whole images (`OmniDebertaImage`), not the pre-flattened \
+                     patch layout EmbeddingGemma 2 uses"
+                ),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Tensor::cat(&pooled, 0)
+    }
 }
 
 impl Model for OmniDebertaModel {
@@ -1453,5 +1491,19 @@ impl Model for OmniDebertaModel {
 
     fn embed(&self, batch: Batch) -> Result<(Option<Tensor>, Option<Tensor>)> {
         self.forward(batch)
+    }
+
+    fn media_geometry(&self) -> Option<MediaGeometry> {
+        // Only when a stem actually loaded: `media_geometry` and `embed_media` must never
+        // disagree about what is served.
+        let has_stem = self.embeddings.image_stem.is_some() || self.embeddings.audio_stem.is_some();
+        has_stem.then_some(MediaGeometry::OmniDeberta {
+            image_size: self.config.image_size,
+            patch_size: self.config.patch_size,
+        })
+    }
+
+    fn embed_media(&self, items: &[PreparedMedia]) -> Result<Tensor> {
+        self.forward_media(items)
     }
 }
