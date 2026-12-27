@@ -6,9 +6,11 @@
 //! `audio_input_features.bin`, `audio_input_features_mask.bin`, the two `*_sentence_embedding.bin`
 //! references, `image.png` and `audio.wav`). Skips when unset.
 //!
-//! Calibration: the references were produced on CPU from the ONNX graphs. A CPU run of this
-//! backend is expected to agree to ~1e-6 in cosine or better, a GPU run to ~1e-6..1e-7 — the ort
-//! backend reaches 2.442e-08 (image) and 1.968e-08 (audio) against these same files on GPU.
+//! Calibration: the references were produced on CPU from the ONNX graphs. A CPU f32 run of this
+//! backend reproduces them to ~7e-12 in cosine. A CUDA f32 run is looser, for a reason that has
+//! nothing to do with this model — see `threshold` below. For contrast the ort backend reaches
+//! 2.442e-08 (image) and 1.968e-08 (audio) against these same files on GPU, where the graph's
+//! matmuls are not routed through cuBLASLt's TF32 path.
 //!
 //! Unlike the text fixtures there is no `[EMBED]` trap to sidestep here: the media framing
 //! (`MediaTokens::image_input_ids` / `audio_input_ids`) carries the token itself, and
@@ -70,6 +72,24 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .zip(b)
         .map(|(x, y)| (x - y).abs())
         .fold(0f32, f32::max)
+}
+
+/// Acceptance cosine for this build.
+///
+/// CPU f32 reproduces the references to ~1e-11. CUDA f32 does not, and not because of anything in
+/// this model: `Linear::forward` routes every f32 linear on CUDA through cuBLASLt, and `cudarc`
+/// hardcodes `CUBLAS_COMPUTE_32F_FAST_TF32` as the compute type for `Matmul<f32>`
+/// (`cudarc/src/cublaslt/safe.rs`, `impl Matmul<f32> for CudaBlasLT`). So the projections run at
+/// TF32's ~10 mantissa bits while the attention scores and the disentangled term, which go through
+/// `Tensor::matmul`, stay at full f32 (candle defaults `gemm_reduced_precision_f32` to false).
+/// Measured here: 1 - cos = 1.0e-5, max |diff| 5.0e-4. EmbeddingGemma 2's own f32 GPU test accepts
+/// 0.9999 against its CPU-made references for the same reason.
+fn threshold(dtype: &str) -> f64 {
+    match (cfg!(feature = "cuda"), dtype) {
+        (false, "float32") => 0.999999,
+        (true, "float32") => 0.9999,
+        _ => 0.9995,
+    }
 }
 
 struct Fixtures {
@@ -140,7 +160,7 @@ fn test_omni_deberta_media() -> Result<()> {
     // NOTE: `TEI_OMNIDEBERTA_DTYPE` selects the precision. Half precision is only meaningful on
     // CUDA, and its agreement with the f32 CPU references is necessarily looser.
     let dtype = std::env::var("TEI_OMNIDEBERTA_DTYPE").unwrap_or_else(|_| "float32".to_string());
-    let threshold = if dtype == "float32" { 0.999999 } else { 0.9995 };
+    let threshold = threshold(&dtype);
     println!("dtype {dtype}, acceptance cosine > {threshold}");
 
     let backend = CandleBackend::new(
@@ -285,7 +305,7 @@ fn test_omni_deberta_mixed_modality_expert_routing() -> Result<()> {
         None => download_artifacts(MODEL_ID, None, None)?,
     };
     let dtype = std::env::var("TEI_OMNIDEBERTA_DTYPE").unwrap_or_else(|_| "float32".to_string());
-    let threshold = if dtype == "float32" { 0.999999 } else { 0.9995 };
+    let threshold = threshold(&dtype);
     let backend = CandleBackend::new(
         &model_root,
         dtype,

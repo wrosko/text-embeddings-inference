@@ -4,9 +4,9 @@
 //! Driven by `TEI_OMNIDEBERTA_FIXTURES`, a directory holding `ref_text.json` (`texts` and the
 //! matching 768-d `vectors`). Skips when unset.
 //!
-//! Calibration: the references were produced on CPU, so a CPU run of this backend is expected to
-//! agree to ~1e-6 in cosine or better; a GPU run to ~1e-6..1e-7 (the ort backend reaches 2.4e-08
-//! against the media fixtures on the same hardware).
+//! Calibration: the references were produced on CPU. A CPU f32 run of this backend reproduces them
+//! to ~1e-11 in cosine. A CUDA f32 run does not — see `threshold` below; the short version is that
+//! TEI's `Linear` goes through cuBLASLt, whose f32 compute type `cudarc` pins to TF32.
 //!
 //! **The `[EMBED]` trap.** `embed_token_pooling` makes the sequence embedding the state *at*
 //! `[EMBED]` (id 128009), found by `(input_ids == 128009).argmax(1)`. A plain `tokenizer.json`
@@ -114,6 +114,24 @@ fn batch_of(sequences: &[Vec<u32>], pooled_indices: Vec<u32>, raw_indices: Vec<u
     }
 }
 
+/// Acceptance cosine for this build.
+///
+/// CPU f32 reproduces the references to ~1e-11. CUDA f32 does not, and not because of anything in
+/// this model: `Linear::forward` routes every f32 linear on CUDA through cuBLASLt, and `cudarc`
+/// hardcodes `CUBLAS_COMPUTE_32F_FAST_TF32` as the compute type for `Matmul<f32>`
+/// (`cudarc/src/cublaslt/safe.rs`, `impl Matmul<f32> for CudaBlasLT`). So the projections run at
+/// TF32's ~10 mantissa bits while the attention scores and the disentangled term, which go through
+/// `Tensor::matmul`, stay at full f32 (candle defaults `gemm_reduced_precision_f32` to false).
+/// Measured here: 1 - cos = 1.0e-5, max |diff| 5.0e-4. EmbeddingGemma 2's own f32 GPU test accepts
+/// 0.9999 against its CPU-made references for the same reason.
+fn threshold(dtype: &str) -> f64 {
+    match (cfg!(feature = "cuda"), dtype) {
+        (false, "float32") => 0.999999,
+        (true, "float32") => 0.9999,
+        _ => 0.9995,
+    }
+}
+
 fn load_backend(model_root: &std::path::Path) -> Result<CandleBackend> {
     Ok(CandleBackend::new(
         model_root,
@@ -135,6 +153,8 @@ fn test_omni_deberta_text() -> Result<()> {
     let (model_root, _) = download_artifacts(MODEL_ID, None, None)?;
     let tokenizer = load_tokenizer(&model_root)?;
     let backend = load_backend(&model_root)?;
+    let threshold = threshold("float32");
+    println!("acceptance cosine > {threshold}");
 
     // One sequence at a time: the per-request path, and the one the references were made on.
     for (index, text) in reference.texts.iter().enumerate() {
@@ -147,8 +167,8 @@ fn test_omni_deberta_text() -> Result<()> {
         let max_abs = max_abs_diff(embedding, expected);
         println!("text {index}: cosine {cos:.12} max_abs {max_abs:.3e}");
         assert!(
-            cos >= 0.999999,
-            "text {index} cosine {cos} below 0.999999 (max_abs {max_abs})"
+            cos >= threshold,
+            "text {index} cosine {cos} below {threshold} (max_abs {max_abs})"
         );
     }
 
@@ -178,6 +198,7 @@ fn test_omni_deberta_text_batch_matches_single() -> Result<()> {
         .collect();
     let indices: Vec<u32> = (0..sequences.len() as u32).collect();
     let embeddings = backend.embed(batch_of(&sequences, indices, vec![]))?;
+    let threshold = threshold("float32");
 
     for (index, expected) in reference.vectors.iter().enumerate() {
         let embedding = pooled(&embeddings[&index]);
@@ -185,8 +206,8 @@ fn test_omni_deberta_text_batch_matches_single() -> Result<()> {
         let max_abs = max_abs_diff(embedding, expected);
         println!("batched text {index}: cosine {cos:.12} max_abs {max_abs:.3e}");
         assert!(
-            cos >= 0.999999,
-            "batched text {index} cosine {cos} below 0.999999 (max_abs {max_abs})"
+            cos >= threshold,
+            "batched text {index} cosine {cos} below {threshold} (max_abs {max_abs})"
         );
     }
 
