@@ -243,26 +243,48 @@ fn pass_u8(
         (out_len, w)
     };
     let mut out = vec![0u8; channels * oh * ow];
+    // Reused across planes and output rows; only the vertical pass needs it.
+    let mut acc_row = if horizontal { Vec::new() } else { vec![0i64; ow] };
     for c in 0..channels {
         let sp = &src[c * h * w..(c + 1) * h * w];
         let op = &mut out[c * oh * ow..(c + 1) * oh * ow];
-        for (i, (start, weights)) in qt.taps.iter().enumerate() {
-            if horizontal {
-                for y in 0..h {
-                    let row = &sp[y * w..(y + 1) * w];
-                    let mut acc = 0i64;
-                    for (j, &wt) in weights.iter().enumerate() {
-                        acc += row[start + j] as i64 * wt as i64;
-                    }
-                    op[y * ow + i] = ((acc + half) >> p).clamp(0, 255) as u8;
+        if horizontal {
+            // Source row outermost: every output pixel of one row reads from that row's own
+            // `w` bytes, so the whole pass walks the plane once instead of re-entering it per
+            // output column. The tap window is contiguous, which is what lets the reduction
+            // vectorise.
+            for y in 0..h {
+                let row = &sp[y * w..(y + 1) * w];
+                let orow = &mut op[y * ow..(y + 1) * ow];
+                for (slot, (start, weights)) in orow.iter_mut().zip(qt.taps.iter()) {
+                    let window = &row[*start..*start + weights.len()];
+                    let acc: i64 = window
+                        .iter()
+                        .zip(weights)
+                        .map(|(&v, &wt)| v as i64 * wt as i64)
+                        .sum();
+                    *slot = ((acc + half) >> p).clamp(0, 255) as u8;
                 }
-            } else {
-                for x in 0..w {
-                    let mut acc = 0i64;
-                    for (j, &wt) in weights.iter().enumerate() {
-                        acc += sp[(start + j) * w + x] as i64 * wt as i64;
+            }
+        } else {
+            // One output row at a time, one tap at a time, accumulating across the whole row:
+            // source row and accumulator are both contiguous. The original loop had `x`
+            // outermost and the taps innermost, so each tap jumped `w` bytes and nothing in the
+            // inner loop was adjacent to anything else.
+            //
+            // Integer arithmetic, so reordering the accumulation is exact: every output still
+            // sums exactly the same products.
+            for (i, (start, weights)) in qt.taps.iter().enumerate() {
+                acc_row.iter_mut().for_each(|a| *a = 0);
+                for (j, &wt) in weights.iter().enumerate() {
+                    let row = &sp[(start + j) * w..(start + j + 1) * w];
+                    let wt = wt as i64;
+                    for (a, &v) in acc_row.iter_mut().zip(row) {
+                        *a += v as i64 * wt;
                     }
-                    op[i * ow + x] = ((acc + half) >> p).clamp(0, 255) as u8;
+                }
+                for (slot, &acc) in op[i * ow..(i + 1) * ow].iter_mut().zip(acc_row.iter()) {
+                    *slot = ((acc + half) >> p).clamp(0, 255) as u8;
                 }
             }
         }
@@ -382,4 +404,98 @@ pub fn auto_precision_for_axis(in_len: usize, out_len: usize, opts: &ResizeOptio
         .flat_map(|t| t.weights.iter())
         .fold(0.0f64, |m, w| m.max(w.abs()));
     weights_precision(wt_max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The straightforward `pass_u8` the shipping one replaced: output coordinate outermost,
+    /// taps innermost, strided on both axes. Kept as the reference for
+    /// [`tests::the_restructured_passes_are_bit_identical_to_the_reference`] only.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_u8_reference(
+        src: &[u8],
+        channels: usize,
+        h: usize,
+        w: usize,
+        out_len: usize,
+        qt: &QuantTaps,
+        horizontal: bool,
+    ) -> Vec<u8> {
+        let p = qt.precision;
+        let half = 1i64 << (p.saturating_sub(1));
+        let (oh, ow) = if horizontal {
+            (h, out_len)
+        } else {
+            (out_len, w)
+        };
+        let mut out = vec![0u8; channels * oh * ow];
+        for c in 0..channels {
+            let sp = &src[c * h * w..(c + 1) * h * w];
+            let op = &mut out[c * oh * ow..(c + 1) * oh * ow];
+            for (i, (start, weights)) in qt.taps.iter().enumerate() {
+                if horizontal {
+                    for y in 0..h {
+                        let row = &sp[y * w..(y + 1) * w];
+                        let mut acc = 0i64;
+                        for (j, &wt) in weights.iter().enumerate() {
+                            acc += row[start + j] as i64 * wt as i64;
+                        }
+                        op[y * ow + i] = ((acc + half) >> p).clamp(0, 255) as u8;
+                    }
+                } else {
+                    for x in 0..w {
+                        let mut acc = 0i64;
+                        for (j, &wt) in weights.iter().enumerate() {
+                            acc += sp[(start + j) * w + x] as i64 * wt as i64;
+                        }
+                        op[i * ow + x] = ((acc + half) >> p).clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn noisy_plane(channels: usize, h: usize, w: usize) -> Vec<u8> {
+        let mut state = 0xdead_beef_cafe_f00du64;
+        (0..channels * h * w)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect()
+    }
+
+    /// Both restructured passes return **exactly** the bytes the strided ones did.
+    ///
+    /// The horizontal pass moved the source row outermost; the vertical pass now accumulates a
+    /// whole output row per tap. Both are safe only because the accumulation is `i64` integer
+    /// arithmetic over the same products — this is the check on that reasoning. The geometries
+    /// bracket the shipped one (384x256 -> 960x624, pure upscale) with downscales and lopsided
+    /// cases, which exercise the wider tap windows.
+    #[test]
+    fn the_restructured_passes_are_bit_identical_to_the_reference() {
+        let opts = ResizeOptions::default();
+        for (h, w, dst_h, dst_w) in [
+            (256, 384, 624, 960),
+            (480, 640, 240, 320),
+            (97, 513, 256, 64),
+            (33, 33, 33, 33),
+            (7, 11, 29, 3),
+        ] {
+            let src = noisy_plane(3, h, w);
+            let h_taps = quantize(&build_taps(w, dst_w, &opts), opts.precision);
+            let v_taps = quantize(&build_taps(h, dst_h, &opts), opts.precision);
+
+            let got_h = pass_u8(&src, 3, h, w, dst_w, &h_taps, true);
+            let want_h = pass_u8_reference(&src, 3, h, w, dst_w, &h_taps, true);
+            assert_eq!(got_h, want_h, "horizontal {h}x{w} -> {dst_w} differs");
+
+            let got_v = pass_u8(&got_h, 3, h, dst_w, dst_h, &v_taps, false);
+            let want_v = pass_u8_reference(&want_h, 3, h, dst_w, dst_h, &v_taps, false);
+            assert_eq!(got_v, want_v, "vertical {h}x{dst_w} -> {dst_h} differs");
+        }
+    }
 }

@@ -55,6 +55,42 @@ struct Tap {
     weights: Vec<i32>,
 }
 
+/// The same filter bank with every tap's weights concatenated into one allocation.
+///
+/// The per-coordinate `Vec<i32>` is 256 separate heap blocks per axis, read once each per output
+/// pixel; flattening them removes the allocations and the pointer chase, and lets the inner loop
+/// walk one contiguous slice.
+struct TapBank {
+    /// `(source start, offset into `weights`, tap count)` per output coordinate.
+    spans: Vec<(u32, u32, u32)>,
+    weights: Vec<i32>,
+}
+
+impl TapBank {
+    fn build(in_len: usize, out_len: usize, precision_bits: u32) -> Self {
+        let taps = build_taps(in_len, out_len, precision_bits);
+        let total = taps.iter().map(|t| t.weights.len()).sum();
+        let mut spans = Vec::with_capacity(taps.len());
+        let mut weights = Vec::with_capacity(total);
+        for tap in &taps {
+            spans.push((
+                tap.start as u32,
+                weights.len() as u32,
+                tap.weights.len() as u32,
+            ));
+            weights.extend_from_slice(&tap.weights);
+        }
+        Self { spans, weights }
+    }
+
+    #[inline]
+    fn span(&self, i: usize) -> (usize, &[i32]) {
+        let (start, offset, len) = self.spans[i];
+        let (offset, len) = (offset as usize, len as usize);
+        (start as usize, &self.weights[offset..offset + len])
+    }
+}
+
 /// Build the quantised filter bank for `in_len -> out_len` along one axis.
 fn build_taps(in_len: usize, out_len: usize, precision_bits: u32) -> Vec<Tap> {
     let scale = in_len as f64 / out_len as f64;
@@ -118,34 +154,74 @@ pub fn resize_lanczos3_exact(
     );
 
     // ---- horizontal pass: (src_h, src_w) -> (src_h, dst_w) ----
-    let h_taps = build_taps(src_w, dst_w, PRECISION_BITS);
-    let mut tmp = vec![0u8; src_h * dst_w * channels];
+    //
+    // The channel loop is *inside* the tap loop, so each tap reads the `channels` bytes of one
+    // source pixel contiguously instead of walking the row with a stride of `channels` once per
+    // channel. Same products, same order, same integers.
+    let h_taps = TapBank::build(src_w, dst_w, PRECISION_BITS);
+    let src_stride = src_w * channels;
+    let tmp_stride = dst_w * channels;
+    let mut tmp = vec![0u8; src_h * tmp_stride];
+    let mut acc = vec![0i32; channels.max(1)];
     for y in 0..src_h {
-        let row = &src[y * src_w * channels..(y + 1) * src_w * channels];
-        let out = &mut tmp[y * dst_w * channels..(y + 1) * dst_w * channels];
-        for (x, tap) in h_taps.iter().enumerate() {
-            for c in 0..channels {
-                let mut acc = 0i32;
-                for (j, &w) in tap.weights.iter().enumerate() {
-                    acc += row[(tap.start + j) * channels + c] as i32 * w;
+        let row = &src[y * src_stride..(y + 1) * src_stride];
+        let out = &mut tmp[y * tmp_stride..(y + 1) * tmp_stride];
+        if channels == 3 {
+            // The one geometry that ships: RGB. Three named accumulators instead of a
+            // runtime-length inner loop, which is the difference between three independent
+            // dependency chains and a two-instruction loop body the optimiser cannot unroll.
+            for x in 0..dst_w {
+                let (start, weights) = h_taps.span(x);
+                let window = &row[start * 3..(start + weights.len()) * 3];
+                let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
+                for (pixel, &w) in window.chunks_exact(3).zip(weights) {
+                    r += pixel[0] as i32 * w;
+                    g += pixel[1] as i32 * w;
+                    b += pixel[2] as i32 * w;
                 }
-                out[x * channels + c] = finish(acc, PRECISION_BITS);
+                out[x * 3] = finish(r, PRECISION_BITS);
+                out[x * 3 + 1] = finish(g, PRECISION_BITS);
+                out[x * 3 + 2] = finish(b, PRECISION_BITS);
+            }
+        } else {
+            for x in 0..dst_w {
+                let (start, weights) = h_taps.span(x);
+                acc.iter_mut().for_each(|a| *a = 0);
+                let window = &row[start * channels..(start + weights.len()) * channels];
+                for (pixel, &w) in window.chunks_exact(channels).zip(weights) {
+                    for (a, &v) in acc.iter_mut().zip(pixel) {
+                        *a += v as i32 * w;
+                    }
+                }
+                for (slot, &a) in out[x * channels..(x + 1) * channels].iter_mut().zip(&acc) {
+                    *slot = finish(a, PRECISION_BITS);
+                }
             }
         }
     }
 
     // ---- vertical pass: (src_h, dst_w) -> (dst_h, dst_w) ----
-    let v_taps = build_taps(src_h, dst_h, PRECISION_BITS);
-    let mut dst = vec![0u8; dst_h * dst_w * channels];
-    for (y, tap) in v_taps.iter().enumerate() {
-        for x in 0..dst_w {
-            for c in 0..channels {
-                let mut acc = 0i32;
-                for (j, &w) in tap.weights.iter().enumerate() {
-                    acc += tmp[((tap.start + j) * dst_w + x) * channels + c] as i32 * w;
-                }
-                dst[(y * dst_w + x) * channels + c] = finish(acc, PRECISION_BITS);
+    //
+    // One output row at a time, accumulating the whole row for one tap before moving to the next:
+    // both the source row and the accumulator are then walked contiguously, which is what the
+    // original loop — x outermost, tap innermost, stride `dst_w * channels` between taps — could
+    // not do. The arithmetic is integer, so reassociating the row has no effect on the result;
+    // every output still sums exactly the same products.
+    let v_taps = TapBank::build(src_h, dst_h, PRECISION_BITS);
+    let mut dst = vec![0u8; dst_h * tmp_stride];
+    let mut row_acc = vec![0i32; tmp_stride];
+    for y in 0..dst_h {
+        let (start, weights) = v_taps.span(y);
+        row_acc.iter_mut().for_each(|a| *a = 0);
+        for (j, &w) in weights.iter().enumerate() {
+            let row = &tmp[(start + j) * tmp_stride..(start + j + 1) * tmp_stride];
+            for (a, &v) in row_acc.iter_mut().zip(row) {
+                *a += v as i32 * w;
             }
+        }
+        let out = &mut dst[y * tmp_stride..(y + 1) * tmp_stride];
+        for (slot, &a) in out.iter_mut().zip(&row_acc) {
+            *slot = finish(a, PRECISION_BITS);
         }
     }
     dst
@@ -154,6 +230,99 @@ pub fn resize_lanczos3_exact(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The straightforward kernel the shipping one replaced: scalar, strided, one accumulator at a
+    /// time. Kept here as the *reference* for
+    /// [`tests::the_optimised_kernel_is_bit_identical_to_the_reference`] — never as a second
+    /// shipping path.
+    fn resize_lanczos3_reference(
+        src: &[u8],
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+        channels: usize,
+    ) -> Vec<u8> {
+        let h_taps = build_taps(src_w, dst_w, PRECISION_BITS);
+        let mut tmp = vec![0u8; src_h * dst_w * channels];
+        for y in 0..src_h {
+            let row = &src[y * src_w * channels..(y + 1) * src_w * channels];
+            let out = &mut tmp[y * dst_w * channels..(y + 1) * dst_w * channels];
+            for (x, tap) in h_taps.iter().enumerate() {
+                for c in 0..channels {
+                    let mut acc = 0i32;
+                    for (j, &w) in tap.weights.iter().enumerate() {
+                        acc += row[(tap.start + j) * channels + c] as i32 * w;
+                    }
+                    out[x * channels + c] = finish(acc, PRECISION_BITS);
+                }
+            }
+        }
+
+        let v_taps = build_taps(src_h, dst_h, PRECISION_BITS);
+        let mut dst = vec![0u8; dst_h * dst_w * channels];
+        for (y, tap) in v_taps.iter().enumerate() {
+            for x in 0..dst_w {
+                for c in 0..channels {
+                    let mut acc = 0i32;
+                    for (j, &w) in tap.weights.iter().enumerate() {
+                        acc += tmp[((tap.start + j) * dst_w + x) * channels + c] as i32 * w;
+                    }
+                    dst[(y * dst_w + x) * channels + c] = finish(acc, PRECISION_BITS);
+                }
+            }
+        }
+        dst
+    }
+
+    /// A deterministic, high-frequency test image: structure in both axes and in every channel, so
+    /// a transposed index or a dropped tap cannot hide behind smooth gradients.
+    fn noisy_image(w: usize, h: usize, channels: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        (0..w * h * channels)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect()
+    }
+
+    /// The restructured kernel returns **exactly** the bytes the straightforward one does.
+    ///
+    /// This is the gate the whole optimisation rests on. The passes were reordered (channels
+    /// hoisted inside the tap loop; the vertical pass accumulates a whole row per tap) and the
+    /// taps were flattened into one allocation. All of that is safe only because the arithmetic
+    /// is integer — but "only because" is an argument, and this is the check. Geometries cover
+    /// one-axis resampling (the fixture's 384x256, where the vertical taps are an identity),
+    /// two-axis downsampling, two-axis upsampling, and the lopsided case.
+    #[test]
+    fn the_optimised_kernel_is_bit_identical_to_the_reference() {
+        for (w, h) in [
+            (384, 256),
+            (640, 480),
+            (100, 100),
+            (513, 97),
+            (97, 513),
+            (255, 257),
+            (1, 1),
+            (17, 3),
+        ] {
+            let src = noisy_image(w, h, 3);
+            let got = resize_lanczos3_exact(&src, w, h, 256, 256, 3);
+            let want = resize_lanczos3_reference(&src, w, h, 256, 256, 3);
+            let mismatch = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert_eq!(mismatch, 0, "{w}x{h} -> 256x256: {mismatch} bytes differ");
+        }
+
+        // A non-square target and a channel count other than 3, because the kernel's signature
+        // admits both even though the shipping caller uses neither.
+        for channels in [1usize, 2, 4] {
+            let src = noisy_image(71, 43, channels);
+            let got = resize_lanczos3_exact(&src, 71, 43, 128, 64, channels);
+            let want = resize_lanczos3_reference(&src, 71, 43, 128, 64, channels);
+            assert_eq!(got, want, "{channels}-channel 71x43 -> 128x64 differs");
+        }
+    }
 
     /// Quantised weights sum to one unit, to within the rounding Pillow itself leaves behind.
     ///
