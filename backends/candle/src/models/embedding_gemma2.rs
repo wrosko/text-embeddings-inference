@@ -884,6 +884,9 @@ impl EmbeddingGemma2Media {
                     let features = branch.embedder.forward(&features.remove(0))?;
                     (input_ids, branch.token_id, features)
                 }
+                PreparedMedia::OmniDebertaImage { .. } => candle::bail!(
+                    "EmbeddingGemma 2 takes pre-flattened patches (`Image`), not OmniDeBERTa's                      whole-image layout"
+                ),
             };
             // The encoder emits one row per soft token; a disagreement with the prompt would
             // otherwise be scattered silently into the wrong positions

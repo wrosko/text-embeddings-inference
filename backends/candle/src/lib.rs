@@ -19,6 +19,7 @@ use text_embeddings_backend_core::{
 };
 use text_embeddings_backend_media::{
     audio::FEATURE_SIZE, gemma2_image::ImageConfig, prepare_audio, prepare_gemma2_image,
+    prepare_image,
     MediaTokenIds, MediaTokens,
 };
 
@@ -32,7 +33,8 @@ use crate::models::{
     DistilBertConfig, DistilBertModel, EmbeddingGemma2Config, EmbeddingGemma2Model, GTEConfig,
     GTEModel, Gemma3Config, Gemma3Model, JinaBertModel, JinaCodeBertModel, LlamaConfig,
     MPNetConfig, MPNetModel, MistralConfig, Model, ModernBertConfig, ModernBertModel,
-    NomicBertModel, NomicConfig, Pplx1Config, Pplx1Model, Qwen2Config, Qwen3Config, Qwen3Model,
+    NomicBertModel, NomicConfig, OmniDebertaConfig, OmniDebertaModel, Pplx1Config, Pplx1Model,
+    Qwen2Config, Qwen3Config, Qwen3Model,
 };
 #[cfg(feature = "cuda")]
 use crate::models::{
@@ -149,6 +151,8 @@ enum Config {
     ModernBert(ModernBertConfig),
     #[serde(rename(deserialize = "nomic_bert"))]
     NomicBert(NomicConfig),
+    #[serde(rename(deserialize = "omni_deberta"))]
+    OmniDeberta(OmniDebertaConfig),
     #[allow(dead_code)] // NOTE: As it's only used when `cuda` feature is enabled
     Qwen2(Qwen2Config),
     Qwen3(Qwen3Config),
@@ -166,7 +170,10 @@ enum Config {
 struct MediaFrontEnd {
     geometry: MediaGeometry,
     tokens: MediaTokens,
-    image_config: ImageConfig,
+    /// EmbeddingGemma 2's aspect-ratio-preserving resize settings. `None` under
+    /// [`MediaGeometry::OmniDeberta`], whose processor resizes to a fixed square and needs no
+    /// configuration beyond the geometry itself.
+    image_config: Option<ImageConfig>,
 }
 
 pub struct CandleBackend {
@@ -322,6 +329,12 @@ impl CandleBackend {
                 tracing::info!("Starting DebertaV2 model on {:?}", device);
                 Ok(Box::new(DebertaV2Model::load(vb, &config, model_type).s()?))
             }
+            (Config::OmniDeberta(config), Device::Cpu | Device::Metal(_)) => {
+                tracing::info!("Starting OmniDeBERTa model on {:?}", device);
+                Ok(Box::new(
+                    OmniDebertaModel::load(vb, &config, model_type).s()?,
+                ))
+            }
             (
                 Config::Camembert(config) | Config::Roberta(config) | Config::XlmRoberta(config),
                 Device::Cpu | Device::Metal(_),
@@ -466,6 +479,17 @@ impl CandleBackend {
             (Config::DebertaV2(config), Device::Cuda(_)) => {
                 tracing::info!("Starting DebertaV2 model on {:?}", device);
                 Ok(Box::new(DebertaV2Model::load(vb, &config, model_type).s()?))
+            }
+            // NOTE: no flash-attention variant. OmniDeBERTa's disentangled attention adds a
+            // dense `[batch, heads, len, len]` bias to the scores, which neither FA2's API nor
+            // `candle-flash-attn` accepts, so the bias is materialized and fed to a plain
+            // attention on every device.
+            #[cfg(feature = "cuda")]
+            (Config::OmniDeberta(config), Device::Cuda(_)) => {
+                tracing::info!("Starting OmniDeBERTa model on {:?}", device);
+                Ok(Box::new(
+                    OmniDebertaModel::load(vb, &config, model_type).s()?,
+                ))
             }
             #[cfg(feature = "cuda")]
             (Config::DistilBert(config), Device::Cuda(_)) => {
@@ -688,14 +712,12 @@ impl CandleBackend {
                         patch_size,
                         pooling_kernel_size,
                         max_soft_tokens,
-                    } => {
-                        ImageConfig::from_geometry(patch_size, pooling_kernel_size, max_soft_tokens)
-                    }
-                    MediaGeometry::OmniDeberta { .. } => {
-                        return Err(BackendError::Start(
-                            "the candle backend has no OmniDeBERTa media encoder".to_string(),
-                        ))
-                    }
+                    } => Some(ImageConfig::from_geometry(
+                        patch_size,
+                        pooling_kernel_size,
+                        max_soft_tokens,
+                    )),
+                    MediaGeometry::OmniDeberta { .. } => None,
                 };
                 tracing::info!("Media inputs are enabled with geometry {geometry:?}");
                 Some(MediaFrontEnd {
@@ -748,27 +770,51 @@ impl CandleBackend {
                 .collect()
         };
         match item.kind {
-            MediaKind::Image { .. } => {
-                let inputs =
-                    prepare_gemma2_image(item, &front_end.tokens, &front_end.image_config)?;
-                let n_patches = inputs.n_patches;
-                let patch_dim = front_end.image_config.patch_dim();
-                Ok(PreparedMedia::Image {
-                    input_ids: as_u32(inputs.input_ids)?,
-                    pixel_values: candle::Tensor::from_vec(
-                        inputs.pixel_values,
-                        (1, n_patches, patch_dim),
-                        &self.device,
-                    )
-                    .e()?,
-                    position_ids: candle::Tensor::from_vec(
-                        inputs.position_ids,
-                        (1, n_patches, 2),
-                        &self.device,
-                    )
-                    .e()?,
-                })
-            }
+            // The two vision towers take different inputs, so the decoder is chosen by the
+            // geometry the model published rather than by the payload kind alone.
+            MediaKind::Image { .. } => match front_end.geometry {
+                MediaGeometry::OmniDeberta {
+                    image_size,
+                    patch_size: _,
+                } => {
+                    let inputs = prepare_image(item, &front_end.tokens)?;
+                    Ok(PreparedMedia::OmniDebertaImage {
+                        input_ids: as_u32(inputs.input_ids)?,
+                        pixel_values: candle::Tensor::from_vec(
+                            inputs.pixel_values,
+                            (1, 3, image_size, image_size),
+                            &self.device,
+                        )
+                        .e()?,
+                    })
+                }
+                MediaGeometry::EmbeddingGemma2 { .. } => {
+                    let image_config = front_end.image_config.as_ref().ok_or_else(|| {
+                        BackendError::Inference(
+                            "the EmbeddingGemma 2 image geometry loaded without its image                              configuration"
+                                .to_string(),
+                        )
+                    })?;
+                    let inputs = prepare_gemma2_image(item, &front_end.tokens, image_config)?;
+                    let n_patches = inputs.n_patches;
+                    let patch_dim = image_config.patch_dim();
+                    Ok(PreparedMedia::Image {
+                        input_ids: as_u32(inputs.input_ids)?,
+                        pixel_values: candle::Tensor::from_vec(
+                            inputs.pixel_values,
+                            (1, n_patches, patch_dim),
+                            &self.device,
+                        )
+                        .e()?,
+                        position_ids: candle::Tensor::from_vec(
+                            inputs.position_ids,
+                            (1, n_patches, 2),
+                            &self.device,
+                        )
+                        .e()?,
+                    })
+                }
+            },
             MediaKind::Audio { .. } => {
                 let inputs = prepare_audio(item, &front_end.tokens)?;
                 let n_frames = inputs.n_frames;
