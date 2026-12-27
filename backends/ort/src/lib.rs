@@ -713,12 +713,14 @@ impl OrtBackend {
                 ),
             }
         } else {
-            // A `*_specialized.onnx` sibling is preferred when present. It is the same graph with
-            // the data-dependent placeholder scatter constant-folded away -- the patch positions
-            // are fixed by the prompt template, so `Expand` -> `NonZero` -> `ScatterND` rediscovers
-            // a constant on every request. Output is bit-identical; see docs/GRAPH-SPECIALIZATION.md.
+            // A `*_specialized.onnx` sibling is preferred when present, for either modality. It
+            // is the same graph with the data-dependent placeholder scatter folded away -- the
+            // positions are implied by the prompt template, so `Expand` -> `NonZero` ->
+            // `ScatterND` rediscovers them on every request. Output is bit-identical for the
+            // prompts this backend builds, and a graph outside its contract poisons its own
+            // output rather than returning a wrong vector. See docs/GRAPH-SPECIALIZATION.md.
             let vision_path = preferred_graph(graph_dir, "vision_model");
-            let audio_path = graph_dir.join("audio_model.onnx");
+            let audio_path = preferred_graph(graph_dir, "audio_model");
 
             let vision = if vision_path.exists() {
                 tracing::info!("Found a vision graph at {}", vision_path.display());
