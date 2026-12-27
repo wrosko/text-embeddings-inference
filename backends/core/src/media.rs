@@ -102,6 +102,177 @@ pub const AUDIO_SSCP_CONV_LAYERS: u32 = 2;
 /// Checked against the *declared* size, before any base64 decode.
 pub const DEFAULT_MAX_MEDIA_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
+// -------------------------------------------------------------------------------------------
+// Decode limits
+// -------------------------------------------------------------------------------------------
+//
+// `DEFAULT_MAX_MEDIA_PAYLOAD_BYTES` bounds the *compressed* payload, which bounds nothing about
+// what decoding it costs: a solid-colour 12000x12000 PNG is 0.42 MiB on the wire and 412 MiB of
+// RGB8 once decoded, and the two-pass separable resize downstream of it allocates
+// `source_height * target_width * 3` more, which a 1-pixel-wide strip can drive to tens of
+// gigabytes from a payload of a few kilobytes. The constants below are the second half of the
+// admission discipline: the declaration bounds the bytes, and these bound what the bytes may
+// turn into.
+//
+// They are checked against the *header* of the payload, before any pixel buffer is allocated,
+// which is the same "refuse it before it allocates" rule `media_token_budget` applies to the
+// declaration. See `check_image_decode_limits`.
+
+/// Largest width or height, in pixels, of an image payload this server will decode.
+///
+/// `16383` is the largest dimension the WebP container can express (its header carries width and
+/// height as 14-bit fields), and it is at or below the practical ceiling of every other mainstream
+/// encoder and canvas implementation, so no normal tool produces a longer side.
+///
+/// A per-side ceiling is *not* implied by [`MAX_MEDIA_IMAGE_PIXELS`] and is the more important of
+/// the two. Both image pipelines resize with a two-pass separable kernel whose intermediate buffer
+/// is `source_height * target_width * channels`, which depends on one source side alone: a
+/// `1 x 4_000_000` strip is 15.6 KiB as a PNG, has only 4 Mpx, and drives OmniDeBERTa's
+/// intermediate to `4_000_000 * 256 * 3` = 3.07 GB. At this ceiling the same intermediate is at
+/// most `16383 * 256 * 3` = 12.6 MB for OmniDeBERTa and `16383 * 960 * 3` = 47.2 MB for
+/// EmbeddingGemma 2, whatever the aspect ratio.
+pub const MAX_MEDIA_IMAGE_SIDE: u32 = 16_383;
+
+/// Largest pixel count of an image payload this server will decode.
+///
+/// This is exactly Pillow's `MAX_IMAGE_PIXELS` — the threshold at which the library both image
+/// preprocessors here are bit-exact against calls an upload a decompression bomb (it warns above
+/// this value and raises `DecompressionBombError` above twice it). Two consequences make it the
+/// right number rather than a number:
+///
+/// * **It cannot reject a legitimate input.** Every reference tensor this fork is validated
+///   against was produced by Pillow / torchvision. An image above this count would have made the
+///   reference processor itself complain, so nothing that this server must reproduce can be
+///   larger. It also sits above every mainstream camera output (48 Mpx phone, 60.2 Mpx full
+///   frame).
+/// * **It bounds the decode.** `89_478_485 * 3` is one byte under 256 MiB, i.e. the constant is
+///   "one RGB8 image in 256 MiB" by construction, which is what
+///   [`MAX_MEDIA_IMAGE_DECODE_BYTES`] then hands the decoder as its allocation ceiling.
+///
+/// Both pipelines resize to at most `max_soft_tokens * patch_size^2` = 645_120 px, so a payload at
+/// this ceiling is already being downscaled 139x in area; nothing above it could change the output
+/// tensor in a way the model could see.
+pub const MAX_MEDIA_IMAGE_PIXELS: u64 = 89_478_485;
+
+/// Ceiling handed to the image decoder as its own allocation limit (`image::Limits::max_alloc`).
+///
+/// `MAX_MEDIA_IMAGE_PIXELS * 3` — one RGB8 image at the pixel ceiling, one byte under 256 MiB.
+///
+/// This is defence in depth behind [`check_image_decode_limits`], not a restatement of it. The
+/// dimension check covers what the header *declares*; this covers what the decoder actually asks
+/// for, which differs when the file's colour type is wider than RGB8 (a 16-bit RGBA PNG wants
+/// eight bytes per pixel, not three). The `image` crate's own default is 512 MiB, so this halves
+/// the worst case a single payload can allocate inside the decoder.
+pub const MAX_MEDIA_IMAGE_DECODE_BYTES: u64 = MAX_MEDIA_IMAGE_PIXELS * 3;
+
+/// Wall-clock ceiling on decoding and preprocessing one media payload.
+///
+/// Size limits bound the *work* a payload implies but not the *time* it takes: an interlaced or
+/// pathologically filtered file can be slow out of proportion to its dimensions, and the media
+/// path runs on the single backend thread, so one stuck decode stalls every other request —
+/// including text `/embed` — behind it.
+///
+/// Measured on the hardware this was developed on, the slowest decode-and-preprocess of an
+/// *admissible* payload is about 1.0 s: a 12000x12000 PNG (144 Mpx, 1.6x this pixel ceiling)
+/// takes 1581 ms end to end through the EmbeddingGemma 2 pipeline and 888 ms through
+/// OmniDeBERTa's, inference included. Ten seconds is an order of magnitude above that, which
+/// leaves room for interlacing, CPU contention and slower hardware without ever firing on real
+/// traffic, and is still below the 30-60 s timeout a client or reverse proxy typically applies.
+pub const MEDIA_DECODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Abandoned decodes tolerated before a new media payload is refused outright.
+///
+/// A decode that trips [`MEDIA_DECODE_TIMEOUT`] cannot be cancelled — `image` and `hound` expose no
+/// interruption point — so the request is failed and its decoder is left to finish on its own
+/// thread. That is the right trade (a clean refusal beats a stalled server) but it means a timeout
+/// leaves work resident, and a client that keeps sending whatever caused it would otherwise stack
+/// those up without bound.
+///
+/// This counts **only** decodes nobody is waiting for any more, not decodes in progress: a
+/// successful decode never touches it. Bounding concurrency here would be the wrong knob — the
+/// media path is already serialised by the single backend thread — and would make a slow payload
+/// able to refuse the requests behind it. Four caps the resident worst case at four times the
+/// per-payload ceiling while leaving a legitimate request free to go through while a stale decode
+/// drains.
+pub const MAX_ABANDONED_MEDIA_DECODES: usize = 4;
+
+/// Why a payload was refused before, or during, decoding.
+///
+/// Distinct from [`MediaBudgetError`] (which is about the declaration) and from
+/// [`MediaGeometryError`] (which is about token counts): these are facts about the bytes, found
+/// after the budget was granted. All of them are the client's fault, and a backend is expected to
+/// surface them as such — see `BackendError::InvalidMediaPayload`.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum MediaDecodeError {
+    #[error(
+        "the image payload's header declares {width}x{height}, but neither side may exceed \
+         {limit} px. Resize the image before sending it."
+    )]
+    SideTooLarge { width: u32, height: u32, limit: u32 },
+    #[error(
+        "the image payload's header declares {width}x{height} = {pixels} pixels, which exceeds \
+         the {limit} pixel decode ceiling. Resize the image before sending it; every upload is \
+         resized down to a fixed pixel budget before it is embedded, so the detail above this \
+         ceiling cannot reach the model."
+    )]
+    TooManyPixels {
+        width: u32,
+        height: u32,
+        pixels: u64,
+        limit: u64,
+    },
+    #[error("the {kind} payload's header declares no pixels ({width}x{height})")]
+    EmptyImage {
+        kind: &'static str,
+        width: u32,
+        height: u32,
+    },
+    #[error("decoding the {kind} payload did not finish within {timeout_ms} ms and was abandoned")]
+    Timeout { kind: &'static str, timeout_ms: u64 },
+    #[error(
+        "{abandoned} earlier media payloads timed out and their decoders have not finished, which \
+         is the limit ({limit}); no further payload is decoded until they drain. Retry shortly."
+    )]
+    TooBusy { abandoned: usize, limit: usize },
+    #[error(
+        "decoding the {kind} payload failed unexpectedly; the decoder did not return a result"
+    )]
+    DecoderFailed { kind: &'static str },
+}
+
+/// Refuse an image on its *declared* header dimensions, before a pixel buffer is allocated.
+///
+/// The ordering rule this module is built on, applied one step further in: `MediaDeclaration` has
+/// no bytes, so a budget cannot depend on decoded content; this has only a width and a height, so
+/// a decode cannot begin until a shape has been admitted. A decoder's header gives both for free —
+/// `image::ImageReader::into_dimensions` parses the header and nothing else.
+pub fn check_image_decode_limits(width: u32, height: u32) -> Result<(), MediaDecodeError> {
+    if width == 0 || height == 0 {
+        return Err(MediaDecodeError::EmptyImage {
+            kind: "image",
+            width,
+            height,
+        });
+    }
+    if width > MAX_MEDIA_IMAGE_SIDE || height > MAX_MEDIA_IMAGE_SIDE {
+        return Err(MediaDecodeError::SideTooLarge {
+            width,
+            height,
+            limit: MAX_MEDIA_IMAGE_SIDE,
+        });
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_MEDIA_IMAGE_PIXELS {
+        return Err(MediaDecodeError::TooManyPixels {
+            width,
+            height,
+            pixels,
+            limit: MAX_MEDIA_IMAGE_PIXELS,
+        });
+    }
+    Ok(())
+}
+
 /// Media items allowed in one request.
 ///
 /// One, for now. `pixel_values` is indexed by image while `input_ids` is indexed by sequence: the
@@ -1224,5 +1395,90 @@ mod tests {
             unsupported_media("candle"),
             BackendError::Unsupported(message) if message.contains("candle")
         ));
+    }
+
+    // ---- decode limits -----------------------------------------------------------------------
+
+    /// The pixel ceiling is Pillow's `MAX_IMAGE_PIXELS`, which is `1 GiB // 4 // 3` — the count of
+    /// RGB8 pixels that fits in 256 MiB, one byte under. Both halves of that are load-bearing (it
+    /// is the threshold the reference processor itself calls a decompression bomb, *and* it is a
+    /// memory bound), so both are pinned here rather than left to a comment.
+    #[test]
+    fn the_pixel_ceiling_is_pillows_and_is_256_mib_of_rgb8() {
+        assert_eq!(MAX_MEDIA_IMAGE_PIXELS, 1024 * 1024 * 1024 / 4 / 3);
+        assert_eq!(MAX_MEDIA_IMAGE_DECODE_BYTES, 256 * 1024 * 1024 - 1);
+    }
+
+    /// The side ceiling bounds the separable resize's intermediate, which the pixel ceiling does
+    /// not: that buffer is `source_height * target_width * channels` and depends on one source side
+    /// alone. These are the two pipelines' worst cases at the ceiling.
+    #[test]
+    fn the_side_ceiling_bounds_the_resize_intermediate() {
+        let omni = u64::from(MAX_MEDIA_IMAGE_SIDE) * 256 * 3;
+        let gemma = u64::from(MAX_MEDIA_IMAGE_SIDE) * 960 * 3;
+        assert_eq!(omni, 12_582_144, "12.6 MB for a 256-wide target");
+        assert_eq!(gemma, 47_183_040, "47.2 MB for a 960-wide target");
+
+        // Without it, a strip with a tenth of the admissible pixel count costs three orders of
+        // magnitude more. This is the measured `1 x 4_000_000` case.
+        const _: () = assert!(4_000_000 < MAX_MEDIA_IMAGE_PIXELS);
+        assert_eq!(4_000_000u64 * 256 * 3, 3_072_000_000, "3.07 GB");
+    }
+
+    /// Every geometry in the fixture set clears both ceilings by a wide margin. A hardening limit
+    /// that refuses a real image is a regression, so the real images are the test.
+    #[test]
+    fn every_real_geometry_is_admitted() {
+        for (w, h) in [
+            (384u32, 256u32),
+            (256, 384),
+            (640, 480),
+            (100, 100),
+            (513, 97),
+            (1024, 768),
+            (1000, 50),
+            (300, 900),
+            (512, 512),
+            (40, 30),
+            (1920, 1280),
+            // And the largest sensor output anyone sends: 48 Mpx phone, 60.2 Mpx full frame.
+            (8064, 6048),
+            (9504, 6336),
+        ] {
+            assert_eq!(
+                check_image_decode_limits(w, h),
+                Ok(()),
+                "{w}x{h} must be admitted"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ceilings_are_exact_at_their_boundaries() {
+        // 9459^2 = 89_472_681 <= the ceiling; 9460^2 = 89_491_600 is over it.
+        assert_eq!(check_image_decode_limits(9_459, 9_459), Ok(()));
+        assert!(matches!(
+            check_image_decode_limits(9_460, 9_460),
+            Err(MediaDecodeError::TooManyPixels { pixels, .. }) if pixels == 89_491_600
+        ));
+        assert_eq!(check_image_decode_limits(MAX_MEDIA_IMAGE_SIDE, 1), Ok(()));
+        assert!(matches!(
+            check_image_decode_limits(MAX_MEDIA_IMAGE_SIDE + 1, 1),
+            Err(MediaDecodeError::SideTooLarge { .. })
+        ));
+        // A zero side is refused rather than reaching a decoder that would divide by it.
+        assert!(matches!(
+            check_image_decode_limits(0, 0),
+            Err(MediaDecodeError::EmptyImage { .. })
+        ));
+    }
+
+    /// `width * height` is computed in `u64`, so the largest pair a header can hold cannot wrap
+    /// into a small product and slip past the pixel ceiling.
+    #[test]
+    fn the_pixel_count_cannot_overflow_into_admission() {
+        assert!(check_image_decode_limits(u32::MAX, u32::MAX).is_err());
+        assert!(check_image_decode_limits(u32::MAX, 1).is_err());
+        assert!(check_image_decode_limits(65_536, 65_536).is_err());
     }
 }

@@ -1121,7 +1121,9 @@ example = json ! ({"error": "no backend supports media inputs", "error_type": "u
 example = json ! ({"error": "Model is overloaded", "error_type": "overloaded"})),
 (status = 400, description = "Batch is empty", body = ErrorResponse,
 example = json ! ({"error": "Batch is empty", "error_type": "empty"})),
-(status = 422, description = "Batch size, payload size or token budget error", body = ErrorResponse,
+(status = 422, description = "Batch size, payload size or token budget error, or a payload that \
+cannot be decoded: wrong magic bytes, a truncated file, an image above the decode ceiling, a WAV \
+longer than the duration it declared", body = ErrorResponse,
 example = json ! ({"error": "Batch size error", "error_type": "validation"})),
 )
 )]
@@ -2228,9 +2230,63 @@ impl From<serde_json::Error> for ErrorResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{cors_layer, normalize_root_path};
+    use super::{cors_layer, normalize_root_path, ErrorResponse, ErrorType, StatusCode};
     use axum::routing::post;
     use axum::Router;
+    use text_embeddings_backend::BackendError;
+    use text_embeddings_core::TextEmbeddingsError;
+
+    /// The status-code mapping, written out as the table it is.
+    ///
+    /// The row that matters is `InvalidMediaPayload` -> 422. Everything a client can do to a media
+    /// payload — truncate it, mislabel it, oversize it, understate its duration — used to arrive
+    /// as `BackendError::Inference` and therefore as `424 Failed Dependency`: "the server's
+    /// dependency failed, retry", about a request that can never succeed as sent, and a
+    /// `te_request_failure{err="backend"}` counter that reads as a sick backend when the backend is
+    /// fine.
+    #[test]
+    fn the_error_type_to_status_code_mapping() {
+        for (error_type, want) in [
+            (ErrorType::Unhealthy, StatusCode::SERVICE_UNAVAILABLE),
+            (ErrorType::Backend, StatusCode::FAILED_DEPENDENCY),
+            (ErrorType::Overloaded, StatusCode::TOO_MANY_REQUESTS),
+            (ErrorType::Tokenizer, StatusCode::UNPROCESSABLE_ENTITY),
+            (ErrorType::Validation, StatusCode::UNPROCESSABLE_ENTITY),
+            (ErrorType::Empty, StatusCode::BAD_REQUEST),
+            (ErrorType::Unsupported, StatusCode::NOT_IMPLEMENTED),
+        ] {
+            assert_eq!(StatusCode::from(&error_type), want);
+        }
+    }
+
+    /// A hostile media payload is a `422`, and a genuine backend fault is still a `424`.
+    #[test]
+    fn a_rejected_media_payload_is_a_client_error_not_a_backend_failure() {
+        let hostile = TextEmbeddingsError::Backend(BackendError::InvalidMediaPayload(
+            "the image payload's header declares 12000x12000 = 144000000 pixels, which exceeds \
+             the 89478485 pixel decode ceiling."
+                .to_string(),
+        ));
+        let response = ErrorResponse::from(hostile);
+        assert_eq!(
+            StatusCode::from(&response.error_type),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        // Reported as itself, without the `Backend error:` prefix the enclosing variant adds.
+        assert!(
+            response.error.starts_with("the image payload"),
+            "{}",
+            response.error
+        );
+
+        let genuine =
+            TextEmbeddingsError::Backend(BackendError::Inference("session.run failed".to_string()));
+        let response = ErrorResponse::from(genuine);
+        assert_eq!(
+            StatusCode::from(&response.error_type),
+            StatusCode::FAILED_DEPENDENCY
+        );
+    }
 
     #[test]
     fn normalize_root_path_ignores_empty_and_root() {

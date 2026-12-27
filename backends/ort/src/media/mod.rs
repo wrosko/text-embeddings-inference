@@ -43,6 +43,7 @@
 //! two sources disagree.
 
 pub mod audio;
+pub mod decode;
 pub mod gemma2_image;
 pub mod gemma2_resize;
 pub mod image;
@@ -276,6 +277,19 @@ impl MediaTokens {
         }
     }
 
+    /// Framing ids wrapped around a placeholder run under this layout.
+    ///
+    /// The same number [`MediaGeometry::wrapper_tokens`] returns, reached from the resolved token
+    /// set rather than from the geometry. Needed so a sequence length can be *priced* without
+    /// building the id vector it would price: a payload whose header claims an hour of audio must
+    /// be refused without first allocating the three million placeholder ids that hour implies.
+    pub fn wrapper_len(&self) -> usize {
+        match self {
+            MediaTokens::OmniDeberta(_) => WRAPPER_TOKENS_WITH_EMBED,
+            MediaTokens::EmbeddingGemma2(_) => WRAPPER_TOKENS_PLAIN,
+        }
+    }
+
     /// The framing-plus-placeholder id run for one image.
     pub fn image_input_ids(&self, n_placeholders: usize) -> Vec<i64> {
         match self {
@@ -409,14 +423,84 @@ pub struct Gemma2ImageInputs {
     pub n_soft_tokens: usize,
 }
 
+/// Report a payload the client sent as the client's problem.
+///
+/// Everything reachable through `embed_media` is attacker-controlled bytes, and every refusal of
+/// them used to be a `BackendError::Inference`, which the router maps to `424 Failed Dependency` —
+/// "the server's dependency failed, retry" about a request that can never succeed as sent, and a
+/// metric that reads as a sick backend when the backend is fine. Measured against the unmodified
+/// server, *all* of these came back 424: a truncated PNG, wrong magic bytes, a header above the
+/// decode ceiling, a WAV whose data chunk overstates its length, and the understated audio
+/// duration. They are all 422.
+fn invalid_payload(message: String) -> BackendError {
+    BackendError::InvalidMediaPayload(message)
+}
+
+/// The declared image dimensions this item was budgeted on, if it is an image at all.
+fn declared_image_size(item: &MediaItem) -> (Option<u32>, Option<u32>) {
+    match item.kind {
+        MediaKind::Image { width, height } => (width, height),
+        MediaKind::Audio { .. } => (None, None),
+    }
+}
+
+/// The declared clip duration this item was budgeted on.
+fn declared_duration_ms(item: &MediaItem) -> u64 {
+    match item.kind {
+        MediaKind::Audio { duration_ms } => duration_ms,
+        MediaKind::Image { .. } => 0,
+    }
+}
+
+/// Run one decode-and-preprocess on a watchdog thread, under [`decode::run_guarded`].
+///
+/// The payload is copied into the worker because the worker outlives this call when it times out —
+/// a `'static` closure cannot borrow `item.data`. The copy is bounded by the payload ceiling the
+/// request path already enforced (and by `--payload-limit`, 2 MB by default, well below it), and
+/// it buys the property that matters: a decode that does not finish becomes a refusal instead of a
+/// stalled backend thread. The backend thread is *the* backend thread — text `/embed` queues
+/// behind it — so this is not a per-request nicety.
+fn guarded_decode<T, E, F>(
+    kind: &'static str,
+    bytes: &[u8],
+    work: F,
+) -> Result<T, GuardedDecodeError<E>>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: FnOnce(&[u8]) -> Result<T, E> + Send + 'static,
+{
+    let owned = bytes.to_vec();
+    match decode::run_guarded(kind, move || work(&owned)) {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(GuardedDecodeError::Work(e)),
+        Err(e) => Err(GuardedDecodeError::Guard(e)),
+    }
+}
+
+/// Either the decode itself failed, or it never got to finish.
+enum GuardedDecodeError<E> {
+    Work(E),
+    Guard(text_embeddings_backend_core::MediaDecodeError),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for GuardedDecodeError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GuardedDecodeError::Work(e) => write!(f, "{e}"),
+            GuardedDecodeError::Guard(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 /// Decode one OmniDeBERTa image payload into graph inputs.
 ///
 /// The sequence length is `(image_size / patch_size)^2 + 5` whatever the upload's resolution —
 /// the processor resizes to a fixed square — which is why it can be, and is, checked for
 /// **equality** against the admitted count rather than merely for fitting inside it.
 pub fn prepare_image(item: &MediaItem, tokens: &MediaTokens) -> Result<ImageInputs, BackendError> {
-    let pixel_values = image::preprocess_image(&item.data)
-        .map_err(|e| BackendError::Inference(format!("Failed to preprocess the image: {e}")))?;
+    let pixel_values = guarded_decode("image", &item.data, image::preprocess_image)
+        .map_err(|e| invalid_payload(format!("Failed to preprocess the image: {e}")))?;
 
     let n_patches = image::NUM_PATCHES;
     let input_ids = tokens.image_input_ids(n_patches);
@@ -452,18 +536,52 @@ pub fn prepare_gemma2_image(
     tokens: &MediaTokens,
     cfg: &gemma2_image::ImageConfig,
 ) -> Result<Gemma2ImageInputs, BackendError> {
-    let prepared = gemma2_image::preprocess_image(&item.data, cfg)
-        .map_err(|e| BackendError::Inference(format!("Failed to preprocess the image: {e}")))?;
+    // Step 1: price the payload against the shape its *header* declares, before a pixel buffer
+    // exists. The declared width and height the budget was granted on may be a lie, and under this
+    // geometry that changes the soft-token count; decoding, resizing and patchifying a 4000x3000
+    // upload only to find it was admitted as 100x100 is paying for the lie in full before
+    // refusing it. The header is free — see `gemma2_image::probe_dimensions`.
+    let (real_width, real_height) = gemma2_image::probe_dimensions(&item.data)
+        .map_err(|e| invalid_payload(format!("Failed to read the image header: {e}")))?;
+    let geometry = MediaGeometry::EmbeddingGemma2 {
+        patch_size: cfg.patch_size,
+        pooling_kernel_size: cfg.pooling_kernel_size,
+        max_soft_tokens: cfg.max_soft_tokens,
+    };
+    // The identical call the request path budgeted with, on the real shape instead of the declared
+    // one, so "what this payload costs" is computed by one function and not two.
+    let real_tokens = geometry
+        .sequence_tokens(&MediaKind::sized_image(real_width, real_height))
+        .map_err(|e| invalid_payload(e.to_string()))?;
+    if real_tokens > item.admitted_tokens {
+        let (declared_width, declared_height) = declared_image_size(item);
+        return Err(invalid_payload(format!(
+            "the image payload's header declares {real_width}x{real_height}, which needs \
+             {real_tokens} ids under this model's aspect-ratio-preserving rule, but it was \
+             admitted for {} on a declared size of {}x{}. Declare the real dimensions.",
+            item.admitted_tokens,
+            declared_width.map_or_else(|| "?".to_string(), |v| v.to_string()),
+            declared_height.map_or_else(|| "?".to_string(), |v| v.to_string()),
+        )));
+    }
+
+    // Step 2: only now are any pixels read.
+    // `ImageConfig` is `Copy`, so the worker gets its own and borrows nothing from this frame.
+    let cfg = *cfg;
+    let prepared = guarded_decode("image", &item.data, move |bytes| {
+        gemma2_image::preprocess_image(bytes, &cfg)
+    })
+    .map_err(|e| invalid_payload(format!("Failed to preprocess the image: {e}")))?;
 
     let input_ids = tokens.image_input_ids(prepared.n_soft_tokens);
     let attention_mask = vec![1_i64; input_ids.len()];
 
     if input_ids.len() > item.admitted_tokens {
-        let (declared_width, declared_height) = match item.kind {
-            MediaKind::Image { width, height } => (width, height),
-            MediaKind::Audio { .. } => (None, None),
-        };
-        return Err(BackendError::Inference(format!(
+        // Unreachable: the header check above priced the same shape with the same function, and
+        // the decoder cannot produce dimensions its own header did not declare. Kept because a
+        // silent disagreement between the two would be a mis-spliced sequence, not a crash.
+        let (declared_width, declared_height) = declared_image_size(item);
+        return Err(invalid_payload(format!(
             "the image payload decodes to {}x{}, which resizes to {}x{} — a {}x{} patch grid, {} \
              patches padded to {}, {} soft tokens, {} ids — but it was admitted for {} on a \
              declared size of {}x{}. Declare the real dimensions.",
@@ -500,13 +618,46 @@ pub fn prepare_gemma2_image(
 /// request would otherwise be served at a size that was never admitted against
 /// `--max-batch-tokens`.
 pub fn prepare_audio(item: &MediaItem, tokens: &MediaTokens) -> Result<AudioInputs, BackendError> {
-    let waveform = audio::decode_wav(&item.data)
-        .map_err(|e| BackendError::Inference(format!("Failed to decode the audio clip: {e}")))?;
+    // Step 1: price the clip against its own header, before a sample buffer exists.
+    //
+    // The declared duration a client was charged for may be a lie, and the check for that used to
+    // run *after* `log_mel` had FFT'd and mel-projected every frame of the real clip: a payload at
+    // the 32 MiB ceiling is ~1048 s of 16 kHz audio, 104_857 frames, about 3.4 billion
+    // multiply-accumulates, all of it spent on the one backend thread before the refusal. The WAV
+    // header carries the sample count, so the same refusal is reachable for the cost of parsing 44
+    // bytes. `probe_wav` also checks the sample rate here rather than inside `log_mel`.
+    let probe = audio::probe_wav(&item.data)
+        .map_err(|e| invalid_payload(format!("Failed to read the audio header: {e}")))?;
+    let declared_tokens = usize::try_from(text_embeddings_backend_core::audio_tokens_for_frames(
+        text_embeddings_backend_core::audio_frames_for_samples(probe.n_samples),
+    ))
+    .unwrap_or(usize::MAX)
+    .saturating_add(tokens.wrapper_len());
+    if declared_tokens > item.admitted_tokens {
+        let declared = declared_duration_ms(item);
+        return Err(invalid_payload(format!(
+            "the audio payload's header declares {} samples at {} Hz, which needs {} ids, but it \
+             was admitted for {} on a declared duration of {declared} ms. Declare the real \
+             duration.",
+            probe.n_samples, probe.sample_rate, declared_tokens, item.admitted_tokens,
+        )));
+    }
 
-    let (features, features_mask, n_frames) =
-        audio::log_mel(&waveform.samples, waveform.sample_rate).map_err(|e| {
-            BackendError::Inference(format!("Failed to compute the audio log-mel features: {e}"))
-        })?;
+    // Step 2: only now are any samples read.
+    let (features, features_mask, n_frames, n_samples, sample_rate) =
+        guarded_decode("audio", &item.data, |bytes| {
+            let waveform = audio::decode_wav(bytes)?;
+            let (features, mask, n_frames) =
+                audio::log_mel(&waveform.samples, waveform.sample_rate)?;
+            Ok::<_, audio::AudioError>((
+                features,
+                mask,
+                n_frames,
+                waveform.samples.len(),
+                waveform.sample_rate,
+            ))
+        })
+        .map_err(|e| invalid_payload(format!("Failed to decode the audio clip: {e}")))?;
 
     let n_audio_tokens = usize::try_from(text_embeddings_backend_core::audio_tokens_for_frames(
         n_frames as u64,
@@ -516,15 +667,14 @@ pub fn prepare_audio(item: &MediaItem, tokens: &MediaTokens) -> Result<AudioInpu
     let attention_mask = vec![1_i64; input_ids.len()];
 
     if input_ids.len() > item.admitted_tokens {
-        let declared = match item.kind {
-            MediaKind::Audio { duration_ms } => duration_ms,
-            MediaKind::Image { .. } => 0,
-        };
-        return Err(BackendError::Inference(format!(
-            "the audio payload decodes to {} samples at {} Hz, which needs {} tokens, but it was \
-             admitted for {} on a declared duration of {declared} ms. Declare the real duration.",
-            waveform.samples.len(),
-            waveform.sample_rate,
+        // Reachable only if the header understated the data it was followed by, which `hound`
+        // refuses on its own (the sample iterator stops at the declared count), so this is the
+        // same belt-and-braces check the image path keeps.
+        let declared = declared_duration_ms(item);
+        return Err(invalid_payload(format!(
+            "the audio payload decodes to {n_samples} samples at {sample_rate} Hz, which needs {} \
+             tokens, but it was admitted for {} on a declared duration of {declared} ms. Declare \
+             the real duration.",
             input_ids.len(),
             item.admitted_tokens,
         )));
@@ -895,8 +1045,11 @@ mod tests {
         )
         .expect("budgetable");
         let err = prepare_audio(&liar, &OMNI_IDS).expect_err("understated duration is refused");
-        assert!(matches!(err, BackendError::Inference(_)), "{err}");
+        // A client error, not a backend failure: this is a 422, not a 424.
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
         assert!(err.to_string().contains("admitted for"), "{err}");
+        // And it is refused from the header, before the log-mel front end runs over the clip.
+        assert!(err.to_string().contains("header declares"), "{err}");
     }
 
     /// The same clip under the Gemma layout: identical features, one id shorter.
@@ -981,9 +1134,12 @@ mod tests {
         assert_eq!(liar.admitted_tokens, 260);
         let err =
             prepare_gemma2_image(&liar, &GEMMA_IDS, &cfg).expect_err("understated size is refused");
-        assert!(matches!(err, BackendError::Inference(_)), "{err}");
+        // A client error, not a backend failure: this is a 422, not a 424.
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
         assert!(err.to_string().contains("admitted for 260"), "{err}");
         assert!(err.to_string().contains("384x256"), "{err}");
+        // And it is refused from the header, before the resize and patchify run.
+        assert!(err.to_string().contains("header declares"), "{err}");
     }
 
     /// Over-declaring an image is served, exactly like over-declaring a duration.
@@ -1031,5 +1187,319 @@ mod tests {
         assert_eq!(pa.input_ids.len(), 261);
         assert_eq!(pa.input_ids, pb.input_ids);
         assert_eq!(pa.pixel_values.len(), 3 * 256 * 256);
+    }
+
+    // ---- hostile payloads --------------------------------------------------------------------
+    //
+    // Every case below is a refusal, and the thing being asserted is as much *which* refusal as
+    // that there is one: `BackendError::InvalidMediaPayload` is the variant the router maps to
+    // `422 Unprocessable Entity`, and `BackendError::Inference` — what all of these returned before
+    // — is the one it maps to `424 Failed Dependency`. A 424 tells a caller to retry a request
+    // that can never succeed as sent.
+
+    /// A PNG whose `IHDR` claims `w x h` and whose `IDAT` is a few bytes of nothing.
+    ///
+    /// The real shape of a decompression bomb: nothing has to encode the pixels, so the file is
+    /// under 100 bytes for any dimensions the header's `u32` fields can hold. A limit that fires
+    /// only once the decoder asks for memory is a limit on how much memory this is *allowed* to
+    /// waste; the limits here fire on the header, so none is asked for.
+    fn png_claiming(w: u32, h: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            c ^ 0xFFFF_FFFF
+        }
+        fn chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut framed = tag.to_vec();
+            framed.extend_from_slice(data);
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(&framed);
+            out.extend_from_slice(&crc32(&framed).to_be_bytes());
+            out
+        }
+        let mut ihdr = w.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit truecolour, no interlace
+        let mut out = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+        out.extend_from_slice(&chunk(b"IHDR", &ihdr));
+        out.extend_from_slice(&chunk(
+            b"IDAT",
+            &[0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01],
+        ));
+        out.extend_from_slice(&chunk(b"IEND", &[]));
+        out
+    }
+
+    /// A WAV header with hand-chosen fields, so a crafted one can declare things `hound::WavWriter`
+    /// would never write.
+    fn wav_header(channels: u16, sample_rate: u32, bits: u16, data_len: u32) -> Vec<u8> {
+        let block_align = channels * (bits / 8);
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(36u32.wrapping_add(data_len)).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes()); // PCMWAVEFORMAT
+        out.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out
+    }
+
+    fn omni_image_item(bytes: Vec<u8>) -> MediaItem {
+        MediaItem::new(
+            MediaDeclaration::image(bytes.len()),
+            &OMNI_GEOMETRY,
+            "image/png".to_string(),
+            bytes,
+        )
+        .expect("budgetable")
+    }
+
+    fn audio_item(duration_ms: u64, bytes: Vec<u8>) -> MediaItem {
+        MediaItem::new(
+            MediaDeclaration::audio(duration_ms, bytes.len()),
+            &OMNI_GEOMETRY,
+            "audio/wav".to_string(),
+            bytes,
+        )
+        .expect("budgetable")
+    }
+
+    /// The demonstrated bomb: 12000x12000 is 412 MiB of RGB8 and it used to be served `200 OK`.
+    #[test]
+    fn a_decompression_bomb_is_refused_as_a_client_error() {
+        let bomb = png_claiming(12_000, 12_000);
+        assert!(bomb.len() < 200, "{} bytes is not a bomb", bomb.len());
+
+        let err = prepare_image(&omni_image_item(bomb.clone()), &OMNI_IDS)
+            .expect_err("a 144 Mpx payload is refused");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+        assert!(err.to_string().contains("144000000 pixels"), "{err}");
+
+        // The same payload through the other pipeline, which prices it from the header first.
+        let item = MediaItem::new(
+            MediaDeclaration::sized_image(12_000, 12_000, bomb.len()),
+            &GEMMA_GEOMETRY,
+            "image/png".to_string(),
+            bomb,
+        )
+        .expect("budgetable");
+        let err = prepare_gemma2_image(&item, &GEMMA_IDS, &gemma2_image::ImageConfig::default())
+            .expect_err("a 144 Mpx payload is refused");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+    }
+
+    /// The one the pixel ceiling does not catch, and the reason `MAX_MEDIA_IMAGE_SIDE` exists.
+    ///
+    /// `1 x 4_000_000` is 4 Mpx — under any pixel ceiling worth setting, and under `image`'s own
+    /// 512 MiB `max_alloc` — but the resize's first pass allocates `source_height * 256 * 3` for
+    /// OmniDeBERTa, which is 3.07 GB. Measured against the unmodified server from a 15.6 KiB
+    /// payload: `200 OK`, 34.4 s, peak RSS +3024 MB. It scales linearly in the declared height.
+    #[test]
+    fn a_tall_strip_is_refused_before_the_resize_allocates() {
+        let strip = png_claiming(1, 4_000_000);
+        let err = prepare_image(&omni_image_item(strip.clone()), &OMNI_IDS)
+            .expect_err("a 4-million-pixel-tall strip is refused");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+        assert!(err.to_string().contains("16383"), "{err}");
+
+        let item = MediaItem::new(
+            MediaDeclaration::sized_image(1, 4_000_000, strip.len()),
+            &GEMMA_GEOMETRY,
+            "image/png".to_string(),
+            strip,
+        )
+        .expect("budgetable");
+        let err = prepare_gemma2_image(&item, &GEMMA_IDS, &gemma2_image::ImageConfig::default())
+            .expect_err("a 4-million-pixel-tall strip is refused");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+    }
+
+    /// Both legitimate extremes of the fixture set still decode: nothing in the ceilings touches a
+    /// real geometry. `1000x50` is the widest test geometry and `1920x1280` the largest.
+    #[test]
+    fn the_real_geometries_are_all_still_served() {
+        let cfg = gemma2_image::ImageConfig::default();
+        for (w, h) in [
+            (384u32, 256u32),
+            (256, 384),
+            (640, 480),
+            (100, 100),
+            (513, 97),
+            (1024, 768),
+            (1000, 50),
+            (300, 900),
+            (512, 512),
+            (40, 30),
+            (1920, 1280),
+        ] {
+            let bytes = png_bytes(w, h);
+            prepare_image(&omni_image_item(bytes.clone()), &OMNI_IDS)
+                .unwrap_or_else(|e| panic!("omnideberta {w}x{h}: {e}"));
+
+            let item = MediaItem::new(
+                MediaDeclaration::sized_image(w, h, bytes.len()),
+                &GEMMA_GEOMETRY,
+                "image/png".to_string(),
+                bytes,
+            )
+            .expect("budgetable");
+            prepare_gemma2_image(&item, &GEMMA_IDS, &cfg)
+                .unwrap_or_else(|e| panic!("gemma2 {w}x{h}: {e}"));
+        }
+    }
+
+    /// A side one pixel over the ceiling is refused and one pixel under it is served, so the
+    /// boundary is where it is documented to be rather than approximately there.
+    #[test]
+    fn the_side_ceiling_is_exact() {
+        use text_embeddings_backend_core::MAX_MEDIA_IMAGE_SIDE;
+        let over = png_claiming(MAX_MEDIA_IMAGE_SIDE + 1, 4);
+        assert!(prepare_image(&omni_image_item(over), &OMNI_IDS).is_err());
+        // At the ceiling the header passes; the payload is still a truncated IDAT, so what comes
+        // back is a decode failure rather than a limit refusal — which is the point: the limit is
+        // no longer the thing stopping it.
+        let at = png_claiming(MAX_MEDIA_IMAGE_SIDE, 4);
+        let err = prepare_image(&omni_image_item(at), &OMNI_IDS).expect_err("truncated IDAT");
+        assert!(err.to_string().contains("image decode failed"), "{err}");
+    }
+
+    #[test]
+    fn a_truncated_png_is_a_client_error() {
+        let bytes = png_bytes(64, 64);
+        let cut = bytes[..bytes.len() / 3].to_vec();
+        let err = prepare_image(&omni_image_item(cut), &OMNI_IDS).expect_err("truncated");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+        assert!(err.to_string().contains("image decode failed"), "{err}");
+    }
+
+    #[test]
+    fn wrong_magic_bytes_are_a_client_error() {
+        let mut bytes = png_bytes(16, 16);
+        bytes[..8].copy_from_slice(b"NOTAPNG!");
+        let err = prepare_image(&omni_image_item(bytes), &OMNI_IDS).expect_err("wrong magic");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+    }
+
+    #[test]
+    fn a_malformed_png_header_is_a_client_error() {
+        // A valid signature followed by a chunk length that is not a chunk.
+        let mut bytes = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+        bytes.extend_from_slice(&[0xFF; 32]);
+        let err = prepare_image(&omni_image_item(bytes), &OMNI_IDS).expect_err("malformed header");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+    }
+
+    /// A WAV whose `data` chunk declares 4 GiB with eight bytes behind it.
+    ///
+    /// The thing being checked is that nothing sizes an allocation from the declared count.
+    /// `hound` computes `num_samples = data_len / bytes_per_sample` from the header and its sample
+    /// iterator reports that as an exact `size_hint`, so `collect::<Result<Vec<_>, _>>()` looked
+    /// like it would reserve two billion samples. It does not: collecting into a `Result` goes
+    /// through an adapter whose `size_hint` lower bound is zero, so the `Vec` grows geometrically
+    /// and stops at the short read. Verified rather than assumed — and this payload is now refused
+    /// from the header anyway, because 2.1 billion samples is not 1000 ms of audio.
+    #[test]
+    fn a_wav_declaring_four_gibibytes_of_samples_is_refused_from_its_header() {
+        let mut bytes = wav_header(1, 16_000, 16, 0xFFFF_FFF0);
+        bytes.extend_from_slice(&[1, 0, 1, 0, 1, 0, 1, 0]);
+
+        let probe = audio::probe_wav(&bytes).expect("the header parses");
+        assert_eq!(probe.n_samples, 0xFFFF_FFF0 / 2);
+
+        let err = prepare_audio(&audio_item(1_000, bytes), &OMNI_IDS).expect_err("refused");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+        assert!(err.to_string().contains("header declares"), "{err}");
+    }
+
+    /// The same lie, declared honestly: the clip is still refused, now by the budget, because
+    /// 2.1 billion samples cannot fit in any `--max-batch-tokens`.
+    #[test]
+    fn a_wav_declaring_four_gibibytes_cannot_be_declared_honestly_either() {
+        use text_embeddings_backend_core::{media_token_budget, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES};
+        let declaration = MediaDeclaration::audio(0xFFFF_FFF0 / 2 / 16, 52);
+        assert!(media_token_budget(
+            &[declaration],
+            &OMNI_GEOMETRY,
+            2048,
+            DEFAULT_MAX_MEDIA_PAYLOAD_BYTES
+        )
+        .is_err());
+    }
+
+    /// A `data` chunk that is shorter than the file claims: refused on the short read, with no
+    /// allocation sized from the claim.
+    #[test]
+    fn a_wav_with_a_short_data_chunk_is_a_client_error() {
+        let mut bytes = wav_header(1, 16_000, 16, 64_000);
+        bytes.extend_from_slice(&[0u8; 200]);
+        let err = prepare_audio(&audio_item(2_000, bytes), &OMNI_IDS).expect_err("short read");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+    }
+
+    /// An absurd channel count is refused rather than being downmixed.
+    #[test]
+    fn a_wav_declaring_thousands_of_channels_is_refused() {
+        let channels = 32_767u16;
+        let mut bytes = wav_header(channels, 16_000, 16, u32::from(channels) * 2);
+        bytes.extend_from_slice(&vec![0u8; channels as usize * 2]);
+        let err = prepare_audio(&audio_item(1_000, bytes), &OMNI_IDS).expect_err("too many");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+        assert!(err.to_string().contains("32767 channels"), "{err}");
+
+        // A real multichannel layout still works: stereo downmixes as it always did.
+        let mut stereo = wav_header(2, 16_000, 16, 4 * 32_000);
+        stereo.extend_from_slice(&vec![0u8; 4 * 32_000]);
+        prepare_audio(&audio_item(2_000, stereo), &OMNI_IDS).expect("stereo is served");
+    }
+
+    /// Wrong sample rate is refused from the header, not from inside the front end.
+    #[test]
+    fn a_wav_at_the_wrong_sample_rate_is_refused_from_its_header() {
+        let mut bytes = wav_header(1, 44_100, 16, 64_000);
+        bytes.extend_from_slice(&vec![0u8; 64_000]);
+        let err = prepare_audio(&audio_item(2_000, bytes), &OMNI_IDS).expect_err("44.1 kHz");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+        assert!(err.to_string().contains("16000 Hz"), "{err}");
+    }
+
+    #[test]
+    fn a_truncated_wav_is_a_client_error() {
+        let bytes = wav_bytes(32_000);
+        let cut = bytes[..bytes.len() / 3].to_vec();
+        let err = prepare_audio(&audio_item(2_000, cut), &OMNI_IDS).expect_err("truncated");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+    }
+
+    #[test]
+    fn a_non_wav_payload_is_a_client_error() {
+        let err = prepare_audio(&audio_item(1_000, b"RIFFnope".to_vec()), &OMNI_IDS)
+            .expect_err("not a wav");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+    }
+
+    /// An image payload sent down the audio path, and the reverse: both are the client's problem.
+    #[test]
+    fn a_payload_of_the_wrong_kind_is_a_client_error() {
+        let png = png_bytes(16, 16);
+        let err = prepare_audio(&audio_item(1_000, png), &OMNI_IDS).expect_err("png is not a wav");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
+
+        let wav = wav_bytes(1_000);
+        let err = prepare_image(&omni_image_item(wav), &OMNI_IDS).expect_err("wav is not an image");
+        assert!(matches!(err, BackendError::InvalidMediaPayload(_)), "{err}");
     }
 }

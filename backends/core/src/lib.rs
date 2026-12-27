@@ -8,11 +8,14 @@ use thiserror::Error;
 mod media;
 pub use media::{
     aspect_ratio_preserving_size, audio_frames_for_samples, audio_tokens_for_frames,
-    media_token_budget, soft_tokens_for_grid, sscp_conv_out_len, unsupported_media, MediaBatch,
-    MediaBudgetError, MediaDeclaration, MediaGeometry, MediaGeometryError, MediaItem, MediaKind,
-    AUDIO_FRAME_LENGTH, AUDIO_HOP_LENGTH, AUDIO_SAMPLING_RATE, AUDIO_SSCP_CONV_LAYERS,
-    DEFAULT_MAX_MEDIA_PAYLOAD_BYTES, IMAGE_PATCH_TOKENS, IMAGE_SIZE, MAX_MEDIA_ITEMS_PER_REQUEST,
-    MEDIA_WRAPPER_TOKENS, PATCH_SIZE, WRAPPER_TOKENS_PLAIN, WRAPPER_TOKENS_WITH_EMBED,
+    check_image_decode_limits, media_token_budget, soft_tokens_for_grid, sscp_conv_out_len,
+    unsupported_media, MediaBatch, MediaBudgetError, MediaDeclaration, MediaDecodeError,
+    MediaGeometry, MediaGeometryError, MediaItem, MediaKind, AUDIO_FRAME_LENGTH, AUDIO_HOP_LENGTH,
+    AUDIO_SAMPLING_RATE, AUDIO_SSCP_CONV_LAYERS, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES,
+    IMAGE_PATCH_TOKENS, IMAGE_SIZE, MAX_ABANDONED_MEDIA_DECODES, MAX_MEDIA_IMAGE_DECODE_BYTES,
+    MAX_MEDIA_IMAGE_PIXELS, MAX_MEDIA_IMAGE_SIDE, MAX_MEDIA_ITEMS_PER_REQUEST,
+    MEDIA_DECODE_TIMEOUT, MEDIA_WRAPPER_TOKENS, PATCH_SIZE, WRAPPER_TOKENS_PLAIN,
+    WRAPPER_TOKENS_WITH_EMBED,
 };
 
 #[derive(Debug)]
@@ -160,6 +163,15 @@ pub enum BackendError {
     Start(String),
     #[error("{0}")]
     Inference(String),
+    /// A media payload the client sent cannot be decoded, or decodes to something that was never
+    /// admitted. **A client error, not a backend failure**, and the only reason this is a separate
+    /// variant from [`BackendError::Inference`]: everything reached through `embed_media` is
+    /// attacker-controlled bytes, and reporting "this PNG is truncated" as a backend fault maps it
+    /// to `424 Failed Dependency`, which tells a caller to retry something that can never succeed
+    /// and tells an operator their backend is sick when it is not. Maps to
+    /// `422 Unprocessable Entity`.
+    #[error("{0}")]
+    InvalidMediaPayload(String),
     #[error("Backend is unhealthy")]
     Unhealthy,
     #[error("Weights not found: {0}")]

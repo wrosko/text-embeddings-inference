@@ -171,6 +171,8 @@ pub struct ImageInputs {
 pub enum Error {
     /// `image` could not decode the bytes.
     Decode(image::ImageError),
+    /// The payload's header is readable and describes an image outside the decode limits.
+    Limit(text_embeddings_backend_core::MediaDecodeError),
     /// `max_soft_tokens` was not in [`SUPPORTED_SOFT_TOKENS`].
     UnsupportedSoftTokens(usize),
     /// The shared sizing rule refused this shape. Carries its own explanation.
@@ -186,6 +188,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Decode(e) => write!(f, "image decode failed: {e}"),
+            Error::Limit(e) => write!(f, "{e}"),
             Error::UnsupportedSoftTokens(n) => {
                 write!(
                     f,
@@ -206,6 +209,15 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<super::decode::DecodeError> for Error {
+    fn from(e: super::decode::DecodeError) -> Self {
+        match e {
+            super::decode::DecodeError::Decode(e) => Error::Decode(e),
+            super::decode::DecodeError::Limit(e) => Error::Limit(e),
+        }
+    }
+}
 
 impl From<image::ImageError> for Error {
     fn from(e: image::ImageError) -> Self {
@@ -290,10 +302,24 @@ pub fn position_ids(grid_rows: usize, grid_cols: usize, max_patches: usize) -> V
     out
 }
 
+/// The image's real dimensions, read from the payload's header and nothing else.
+///
+/// Exposed so the backend can price a payload against what it actually *is* before any of it is
+/// decoded: under this geometry the soft-token count moves with the shape, so a client that
+/// declared 100x100 and sent 4000x3000 has to be refused — and refusing it after a full decode,
+/// resize and patchify is paying for the lie before rejecting it. See
+/// `super::prepare_gemma2_image`.
+pub fn probe_dimensions(bytes: &[u8]) -> Result<(u32, u32), Error> {
+    Ok(super::decode::probe_dimensions(bytes)?)
+}
+
 /// Decode `bytes` and run the full reference pipeline.
 pub fn preprocess_image(bytes: &[u8], cfg: &ImageConfig) -> Result<ImageInputs, Error> {
     // do_convert_rgb: PIL `.convert("RGB")` — drops alpha, expands grayscale.
-    let img = image::load_from_memory(bytes)?.to_rgb8();
+    //
+    // `super::decode::decode_rgb8` is the `image::load_from_memory(bytes)?.to_rgb8()` this used to
+    // be, with the decode limits applied to the header before a pixel buffer exists.
+    let img = super::decode::decode_rgb8(bytes)?;
     let (w, h) = (img.width() as usize, img.height() as usize);
     let interleaved = img.into_raw();
     // TorchvisionBackend.process_image: HWC -> CHW.
