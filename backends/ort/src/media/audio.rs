@@ -491,10 +491,20 @@ mod tests {
         assert_eq!(mask.len(), 199);
         assert_eq!(features.len(), 199 * FEATURE_SIZE);
         assert_eq!(core::audio_tokens_for_frames(n_frames as u64), 50);
-        assert_eq!(
-            core::MediaKind::Audio { duration_ms: 2_000 }.sequence_tokens(),
-            55
-        );
+        // The same clip costs 55 ids under OmniDeBERTa's framing and 54 under Gemma's; the mel
+        // features above are shared by both.
+        let omni = core::MediaGeometry::OmniDeberta {
+            image_size: 256,
+            patch_size: 16,
+        };
+        let gemma = core::MediaGeometry::EmbeddingGemma2 {
+            patch_size: 16,
+            pooling_kernel_size: 3,
+            max_soft_tokens: 280,
+        };
+        let clip = core::MediaKind::Audio { duration_ms: 2_000 };
+        assert_eq!(omni.sequence_tokens(&clip), Ok(55));
+        assert_eq!(gemma.sequence_tokens(&clip), Ok(54));
     }
 
     /// Silence floors at `ln(1e-3)`: the epsilon is *additive* inside the log, not a

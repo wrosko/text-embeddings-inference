@@ -3,11 +3,11 @@ use serde::de::{SeqAccess, Visitor};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::fmt::Formatter;
-use text_embeddings_backend::MediaDeclaration;
 #[cfg(test)]
 use text_embeddings_backend::{
     media_token_budget, MediaBudgetError, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES,
 };
+use text_embeddings_backend::{MediaDeclaration, MediaKind};
 use text_embeddings_core::tokenization::EncodingInput;
 use utoipa::openapi::{RefOr, Schema};
 use utoipa::ToSchema;
@@ -716,11 +716,25 @@ impl MediaSource {
 #[derive(Deserialize, ToSchema, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum MediaInput {
-    /// An image. Costs a flat `IMAGE_PATCH_TOKENS + MEDIA_WRAPPER_TOKENS` tokens whatever its
-    /// resolution — the processor resizes to a fixed square — which is why the budget needs no
-    /// decode and is exact rather than a bound.
+    /// An image.
+    ///
+    /// `width` / `height` are the image's pixel dimensions. Whether they are *required* depends on
+    /// the loaded model, which is why they are optional here and validated against the backend's
+    /// published geometry:
+    ///
+    /// * A model whose processor resizes to a fixed square (OmniDeBERTa) costs the same number of
+    ///   tokens at any resolution, so they are ignored outright.
+    /// * A model whose processor preserves aspect ratio (EmbeddingGemma 2) costs a number of
+    ///   tokens that *moves* with the shape, so they are required — exactly as `duration_ms` is
+    ///   required for a clip, and for exactly the same reason: the budget has to be computed
+    ///   before anything is decoded. The backend recomputes the real count from the pixels and
+    ///   refuses a payload that wants more tokens than were declared.
     Image {
         source: MediaSource,
+        #[schema(default = "null", example = "384", nullable = true)]
+        width: Option<u32>,
+        #[schema(default = "null", example = "256", nullable = true)]
+        height: Option<u32>,
         #[schema(default = "null", example = "image/png", nullable = true)]
         mime_type: Option<String>,
     },
@@ -759,7 +773,13 @@ impl MediaInput {
     pub(crate) fn declaration(&self) -> MediaDeclaration {
         let declared_bytes = self.source().declared_bytes();
         match self {
-            MediaInput::Image { .. } => MediaDeclaration::image(declared_bytes),
+            MediaInput::Image { width, height, .. } => MediaDeclaration {
+                kind: MediaKind::Image {
+                    width: *width,
+                    height: *height,
+                },
+                declared_bytes,
+            },
             MediaInput::Audio { duration_ms, .. } => {
                 MediaDeclaration::audio(*duration_ms, declared_bytes)
             }
@@ -804,6 +824,19 @@ pub(crate) struct EmbedMediaResponse(pub Vec<Vec<f32>>);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use text_embeddings_backend::MediaGeometry;
+
+    /// The geometry the OmniDeBERTa checkpoint publishes.
+    const OMNI: MediaGeometry = MediaGeometry::OmniDeberta {
+        image_size: 256,
+        patch_size: 16,
+    };
+    /// The geometry the EmbeddingGemma 2 checkpoint publishes.
+    const GEMMA: MediaGeometry = MediaGeometry::EmbeddingGemma2 {
+        patch_size: 16,
+        pooling_kernel_size: 3,
+        max_soft_tokens: 280,
+    };
 
     #[test]
     fn truncate_schema_does_not_claim_a_false_default() {
@@ -851,10 +884,12 @@ mod tests {
         assert_eq!(inputs[2].mime_type(), "audio/wav");
 
         let declarations: Vec<MediaDeclaration> = inputs.iter().map(|i| i.declaration()).collect();
-        // One image is 256 patch tokens plus the 5-token frame.
-        assert_eq!(declarations[0].kind.sequence_tokens(), 261);
-        // 2.00 s at 16 kHz is 199 mel frames -> 50 audio tokens -> 55 ids.
-        assert_eq!(declarations[2].kind.sequence_tokens(), 55);
+        // Under OmniDeBERTa one image is 256 patch tokens plus the 5-token frame, whatever its
+        // resolution and whether or not one was declared.
+        assert_eq!(OMNI.sequence_tokens(&declarations[0].kind), Ok(261));
+        // 2.00 s at 16 kHz is 199 mel frames -> 50 audio tokens -> 55 ids there, 54 under Gemma.
+        assert_eq!(OMNI.sequence_tokens(&declarations[2].kind), Ok(55));
+        assert_eq!(GEMMA.sequence_tokens(&declarations[2].kind), Ok(54));
     }
 
     #[test]
@@ -874,7 +909,7 @@ mod tests {
     fn one_item_is_admitted_and_two_are_refused() {
         let one = [MediaDeclaration::image(4_096)];
         assert_eq!(
-            media_token_budget(&one, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            media_token_budget(&one, &OMNI, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
             Ok(261)
         );
         let two = [
@@ -882,7 +917,7 @@ mod tests {
             MediaDeclaration::image(4_096),
         ];
         assert!(matches!(
-            media_token_budget(&two, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            media_token_budget(&two, &OMNI, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
             Err(MediaBudgetError::TooManyItems { got: 2, limit: 1 })
         ));
     }
@@ -892,10 +927,19 @@ mod tests {
     #[test]
     fn an_oversized_declared_payload_is_refused_without_decoding() {
         let declarations = [MediaDeclaration::image(100 * 1024 * 1024)];
-        assert!(matches!(
-            media_token_budget(&declarations, 16_384, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
-            Err(MediaBudgetError::PayloadTooLarge { index: 0, .. })
-        ));
+        // Refused on size under either geometry, and under Gemma *before* it would have
+        // complained about the missing dimensions: size is the cheaper gate and fires first.
+        for geometry in [&OMNI, &GEMMA] {
+            assert!(matches!(
+                media_token_budget(
+                    &declarations,
+                    geometry,
+                    16_384,
+                    DEFAULT_MAX_MEDIA_PAYLOAD_BYTES
+                ),
+                Err(MediaBudgetError::PayloadTooLarge { index: 0, .. })
+            ));
+        }
     }
 
     /// A clip too long for `--max-batch-tokens` is refused on its declared duration, again with
@@ -904,7 +948,7 @@ mod tests {
     fn a_long_clip_is_refused_on_its_declared_duration() {
         let declarations = [MediaDeclaration::audio(600_000, 1_024)];
         assert!(matches!(
-            media_token_budget(&declarations, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
+            media_token_budget(&declarations, &OMNI, 2_048, DEFAULT_MAX_MEDIA_PAYLOAD_BYTES),
             Err(MediaBudgetError::OverBudget {
                 needed: 15_005,
                 max_batch_tokens: 2_048
