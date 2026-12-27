@@ -19,6 +19,11 @@ fn backend(graph: &[u8], padding_side: PaddingSide, pool: Pool) -> OrtBackend {
         .unwrap();
     OrtBackend {
         session: Mutex::new(session),
+        // No media graphs: these fixtures are text-only, so this backend must behave exactly as
+        // it did before media existed, `supports_media() == false` included.
+        vision_session: None,
+        audio_session: None,
+        media_tokens: None,
         config: Config {
             pad_token_id: Some(0),
             hidden_size: Some(2),

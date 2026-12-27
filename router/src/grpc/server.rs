@@ -1533,6 +1533,7 @@ impl From<ErrorResponse> for Status {
             ErrorType::Validation => Code::InvalidArgument,
             ErrorType::Tokenizer => Code::FailedPrecondition,
             ErrorType::Empty => Code::InvalidArgument,
+            ErrorType::Unsupported => Code::Unimplemented,
         };
 
         Status::new(code, value.error)

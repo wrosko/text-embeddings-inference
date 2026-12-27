@@ -650,6 +650,9 @@ pub enum ErrorType {
     Validation,
     Tokenizer,
     Empty,
+    /// The request is well-formed but the loaded backend cannot serve it at all — e.g. media
+    /// input against a text-only backend. Maps to 501 Not Implemented.
+    Unsupported,
 }
 
 #[derive(Serialize)]

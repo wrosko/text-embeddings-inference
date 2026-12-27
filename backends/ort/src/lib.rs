@@ -12,8 +12,12 @@ use ort::session::{builder::GraphOptimizationLevel, Session, SessionInputValue};
 use serde::Deserialize;
 
 use text_embeddings_backend_core::{
-    Backend, BackendError, Batch, Embedding, Embeddings, ModelType, Pool, Predictions,
+    unsupported_media, Backend, BackendError, Batch, Embedding, Embeddings, MediaBatch, MediaKind,
+    ModelType, Pool, Predictions, IMAGE_PATCH_TOKENS, MAX_MEDIA_ITEMS_PER_REQUEST,
 };
+
+mod media;
+use crate::media::MediaTokens;
 
 #[cfg(test)]
 mod tests;
@@ -53,10 +57,119 @@ fn ort_environment() -> Result<&'static Environment, BackendError> {
         })
 }
 
+/// Build and commit one ONNX Runtime session, with the execution-provider setup every graph in
+/// a model directory shares.
+///
+/// Factored out so the text graph and the media graphs are provably configured the same way: they
+/// share the one process-wide `Environment`, the same thread count, the same optimization level,
+/// and — crucially — the same CUDA registration, including its `error_on_failure` behaviour. A
+/// media session quietly landing on CPU while the text session held VRAM would be invisible in
+/// every output except the latency.
+fn commit_session(onnx_path: &Path, label: &str) -> Result<Session, BackendError> {
+    #[allow(unused_mut)]
+    let mut builder = Session::builder(ort_environment()?)
+        .s()?
+        .with_intra_threads(num_cpus::get())
+        .s()?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .s()?;
+
+    // Opt-in GPU execution.
+    //
+    // ONNX Runtime's default on a failed execution provider registration is to log and carry
+    // on with CPU, which makes "I asked for CUDA" worthless as evidence: the server reaches
+    // Ready and returns correct vectors while holding zero VRAM. `error_on_failure` turns that
+    // into a propagated `Err`, so a build that explicitly enabled the `cuda` feature refuses to
+    // start rather than silently serving CPU results. Set `ORT_CUDA_REQUIRED=0` to opt back
+    // into the silent CPU fallback.
+    #[cfg(feature = "cuda")]
+    {
+        let device_id: i32 = std::env::var("ORT_CUDA_DEVICE_ID")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let required = !matches!(
+            std::env::var("ORT_CUDA_REQUIRED").as_deref(),
+            Ok("0") | Ok("false") | Ok("no")
+        );
+
+        let cuda = ort::ep::CUDA::default().with_device_id(device_id).build();
+        let cuda = if required {
+            cuda.error_on_failure()
+        } else {
+            cuda.fail_silently()
+        };
+
+        builder = builder.with_execution_providers([cuda]).map_err(|e| {
+            BackendError::Start(format!(
+                "Failed to register the ONNX Runtime CUDA execution provider on device \
+                 {device_id} for the {label} graph: {e}. Check that the CUDA 13 and cuDNN 9 \
+                 runtime libraries are on the loader path. Set `ORT_CUDA_REQUIRED=0` to fall back \
+                 to CPU instead."
+            ))
+        })?;
+
+        if required {
+            // Only provable in this branch: with `fail_silently` an `Ok` here says nothing
+            // about whether the provider actually registered.
+            tracing::info!(
+                "Registered the ONNX Runtime CUDA execution provider on device {device_id} for \
+                 the {label} graph"
+            );
+        } else {
+            tracing::warn!(
+                "`ORT_CUDA_REQUIRED=0`: a failed CUDA execution provider registration will \
+                 fall back to CPU. Check the `ort::ep` log to see whether it registered."
+            );
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    let _ = label;
+
+    builder.commit_from_file(onnx_path).s()
+}
+
+/// Fail start-up unless `session` declares every one of `required` as an input.
+///
+/// Guards against pointing the media loader at a graph that happens to sit at the probed path but
+/// is not the graph this code knows how to feed. The alternative is an `ort` run error on the
+/// first request, long after the server has reported itself Ready.
+fn require_inputs(session: &Session, label: &str, required: &[&str]) -> Result<(), BackendError> {
+    let present: Vec<&str> = session.inputs().iter().map(|input| input.name()).collect();
+    for name in required {
+        if !present.contains(name) {
+            return Err(BackendError::Start(format!(
+                "the {label} graph does not take `{name}`; it takes {present:?}. This does not \
+                 look like an OmniDeBERTa {label} export."
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     pub pad_token_id: Option<usize>,
     pub eos_token_id: Option<usize>,
+    pub bos_token_id: Option<usize>,
+
+    // NOTE: the ids of the media placeholder tokens. Present on `omni_deberta`, absent on every
+    // text-only model, which is why they are all optional: `media::MediaTokens` cross-checks
+    // whichever of these are present against `tokenizer_config.json` + `tokenizer.json`, and only
+    // a model with a media graph ever needs them to resolve.
+    pub embed_token_id: Option<usize>,
+    pub boi_token_id: Option<usize>,
+    pub eoi_token_id: Option<usize>,
+    pub image_token_id: Option<usize>,
+    pub boa_token_id: Option<usize>,
+    pub eoa_token_id: Option<usize>,
+    pub audio_token_id: Option<usize>,
+
+    // NOTE: the image geometry the processor resizes to. Used to verify that this checkpoint's
+    // patch count really is the one the request path budgets against.
+    pub image_size: Option<usize>,
+    pub patch_size: Option<usize>,
 
     // NOTE: `bidirectional_pplx_qwen3` produces `pooler_output_int8` embeddings besides
     // `last_hidden_state` (+ pooling), which should be used until there's native support for a
@@ -136,6 +249,17 @@ struct ModelInputs {
 
 pub struct OrtBackend {
     session: Mutex<Session>,
+    /// `onnx/vision_model.onnx`, when the model directory ships one.
+    ///
+    /// Discovered by probing, never by a flag: a repository either has a media graph next to its
+    /// text graph or it does not, and a model without one must behave exactly as it did before
+    /// this existed.
+    vision_session: Option<Mutex<Session>>,
+    /// `onnx/audio_model.onnx`, same discovery rule.
+    audio_session: Option<Mutex<Session>>,
+    /// Placeholder token ids, resolved from the model directory. `Some` iff at least one media
+    /// session loaded.
+    media_tokens: Option<MediaTokens>,
     config: Config,
     tokenizer_config: TokenizerConfig,
 
@@ -201,62 +325,7 @@ impl OrtBackend {
             }
         };
 
-        let mut builder = Session::builder(ort_environment()?)
-            .s()?
-            .with_intra_threads(num_cpus::get())
-            .s()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .s()?;
-
-        // Opt-in GPU execution.
-        //
-        // ONNX Runtime's default on a failed execution provider registration is to log and carry
-        // on with CPU, which makes "I asked for CUDA" worthless as evidence: the server reaches
-        // Ready and returns correct vectors while holding zero VRAM. `error_on_failure` turns that
-        // into a propagated `Err`, so a build that explicitly enabled the `cuda` feature refuses to
-        // start rather than silently serving CPU results. Set `ORT_CUDA_REQUIRED=0` to opt back
-        // into the silent CPU fallback.
-        #[cfg(feature = "cuda")]
-        {
-            let device_id: i32 = std::env::var("ORT_CUDA_DEVICE_ID")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            let required = !matches!(
-                std::env::var("ORT_CUDA_REQUIRED").as_deref(),
-                Ok("0") | Ok("false") | Ok("no")
-            );
-
-            let cuda = ort::ep::CUDA::default().with_device_id(device_id).build();
-            let cuda = if required {
-                cuda.error_on_failure()
-            } else {
-                cuda.fail_silently()
-            };
-
-            builder = builder.with_execution_providers([cuda]).map_err(|e| {
-                BackendError::Start(format!(
-                    "Failed to register the ONNX Runtime CUDA execution provider on device \
-                     {device_id}: {e}. Check that the CUDA 13 and cuDNN 9 runtime libraries are on \
-                     the loader path. Set `ORT_CUDA_REQUIRED=0` to fall back to CPU instead."
-                ))
-            })?;
-
-            if required {
-                // Only provable in this branch: with `fail_silently` an `Ok` here says nothing
-                // about whether the provider actually registered.
-                tracing::info!(
-                    "Registered the ONNX Runtime CUDA execution provider on device {device_id}"
-                );
-            } else {
-                tracing::warn!(
-                    "`ORT_CUDA_REQUIRED=0`: a failed CUDA execution provider registration will \
-                     fall back to CPU. Check the `ort::ep` log to see whether it registered."
-                );
-            }
-        }
-
-        let session = builder.commit_from_file(onnx_path).s()?;
+        let session = commit_session(&onnx_path, "text")?;
 
         let mut token_type_ids = false;
         let mut token_type_ids_key = String::from("token_type_ids");
@@ -287,8 +356,84 @@ impl OrtBackend {
             None
         };
 
+        // `--pooling` is inert whenever the graph pools for us.
+        //
+        // The pooled-embedding path prefers the graph's own `sentence_embedding` output over
+        // anything `self.pool` would compute, which is exactly right for an export that already
+        // emits a mean-pooled, L2-normalized vector — but it also means a `--pooling` flag on such
+        // a model changes nothing at all. Say so, rather than accepting a flag that does nothing.
+        if session
+            .outputs()
+            .iter()
+            .any(|output| output.name() == "sentence_embedding")
+        {
+            tracing::warn!(
+                "This ONNX export provides a `sentence_embedding` output, which is used verbatim. \
+                 `--pooling {pool}` has no effect on it, and none on media input either."
+            );
+        }
+
+        // Media graphs, by probe rather than by flag.
+        //
+        // `onnx/vision_model.onnx` and `onnx/audio_model.onnx` are the layout the OmniDeBERTa
+        // repositories use on the Hub. A model directory that has neither loads exactly as it did
+        // before media existed: no extra session, no extra VRAM, `supports_media() == false`.
+        let graph_dir = onnx_path.parent().unwrap_or(model_path);
+        let vision_path = graph_dir.join("vision_model.onnx");
+        let audio_path = graph_dir.join("audio_model.onnx");
+
+        let vision_session = if vision_path.exists() {
+            tracing::info!("Found a vision graph at {}", vision_path.display());
+            let session = commit_session(&vision_path, "vision")?;
+            require_inputs(&session, "vision", &["pixel_values"])?;
+            Some(session)
+        } else {
+            None
+        };
+
+        let audio_session = if audio_path.exists() {
+            tracing::info!("Found an audio graph at {}", audio_path.display());
+            let session = commit_session(&audio_path, "audio")?;
+            require_inputs(
+                &session,
+                "audio",
+                &["input_features", "input_features_mask"],
+            )?;
+            Some(session)
+        } else {
+            None
+        };
+
+        // Resolve the placeholder token ids once, and only when they are actually needed: it
+        // parses `tokenizer.json`, which is megabytes.
+        let media_tokens = if vision_session.is_some() || audio_session.is_some() {
+            // The request path charges an image `IMAGE_PATCH_TOKENS + MEDIA_WRAPPER_TOKENS`
+            // tokens. That is exact for the shipped 256/16 geometry and wrong for any other, so a
+            // checkpoint that disagrees refuses to serve media rather than splicing into a run of
+            // the wrong length.
+            if vision_session.is_some() {
+                let image_size = config.image_size.unwrap_or(media::image::IMAGE_SIZE);
+                let patch_size = config.patch_size.unwrap_or(media::image::PATCH_SIZE);
+                let patches = (image_size / patch_size) * (image_size / patch_size);
+                if patch_size == 0 || patches != IMAGE_PATCH_TOKENS {
+                    return Err(BackendError::Start(format!(
+                        "`config.json` declares image_size={image_size} / patch_size={patch_size}, \
+                         i.e. {patches} patch tokens, but this build admits media requests at \
+                         {IMAGE_PATCH_TOKENS}. Serving the vision graph would splice features into \
+                         a placeholder run of the wrong length."
+                    )));
+                }
+            }
+            Some(MediaTokens::resolve(model_path, &config)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             session: Mutex::new(session),
+            vision_session: vision_session.map(Mutex::new),
+            audio_session: audio_session.map(Mutex::new),
+            media_tokens,
             config,
             tokenizer_config,
             token_type_ids,
@@ -529,6 +674,114 @@ impl Backend for OrtBackend {
             .outputs()
             .iter()
             .any(|output| TOKEN_EMBEDDING_OUTPUTS.contains(&output.name()))
+    }
+
+    /// True once at least one media graph loaded.
+    ///
+    /// Queried exactly once at start-up and cached by the `text-embeddings-backend` wrapper, so
+    /// the router can refuse a media request without a round trip to the backend thread.
+    fn supports_media(&self) -> bool {
+        self.vision_session.is_some() || self.audio_session.is_some()
+    }
+
+    fn embed_media(&self, batch: MediaBatch) -> Result<Embeddings, BackendError> {
+        if batch.is_empty() {
+            return Err(BackendError::Inference(
+                "`embed_media` was given an empty batch".to_string(),
+            ));
+        }
+        if batch.len() > MAX_MEDIA_ITEMS_PER_REQUEST {
+            // Open question, settled conservatively: `pixel_values` is `[images, 3, H, W]` while
+            // `input_ids` is `[batch, length]`. The two axes agree only at one media item per
+            // sequence. Batching several *sequences*, each with its own single image, would also
+            // need right-padding of the placeholder runs, and audio would additionally need
+            // `input_features` padded to a common frame count with `input_features_mask` carrying
+            // the difference. Neither is exercised by any fixture, so rather than ship an
+            // unverified splice this refuses and says why.
+            return Err(BackendError::Inference(format!(
+                "this build embeds {MAX_MEDIA_ITEMS_PER_REQUEST} media item per request, got {}",
+                batch.len()
+            )));
+        }
+
+        let tokens = self
+            .media_tokens
+            .as_ref()
+            .ok_or_else(|| unsupported_media("this model directory"))?;
+        let item = &batch.items[0];
+
+        let embedding = match item.kind {
+            MediaKind::Image => {
+                let session = self.vision_session.as_ref().ok_or_else(|| {
+                    BackendError::Unsupported(
+                        "this model directory has no `vision_model.onnx`, so image input cannot be \
+                         embedded"
+                            .to_string(),
+                    )
+                })?;
+                let inputs = media::prepare_image(item, tokens)?;
+                let length = inputs.input_ids.len();
+
+                let input_ids =
+                    ndarray::Array2::from_shape_vec((1, length), inputs.input_ids).e()?;
+                let attention_mask =
+                    ndarray::Array2::from_shape_vec((1, length), inputs.attention_mask).e()?;
+                let pixel_values = ndarray::Array4::from_shape_vec(
+                    (1, 3, media::image::IMAGE_SIZE, media::image::IMAGE_SIZE),
+                    inputs.pixel_values,
+                )
+                .e()?;
+
+                let ort_inputs = ort::inputs![
+                    "input_ids" => ort::value::Tensor::from_array(input_ids).e()?,
+                    "attention_mask" => ort::value::Tensor::from_array(attention_mask).e()?,
+                    "pixel_values" => ort::value::Tensor::from_array(pixel_values).e()?,
+                ];
+
+                let mut session = session.lock().unwrap();
+                let outputs = session.run(ort_inputs).e()?;
+                sentence_embedding(&outputs)?
+            }
+            MediaKind::Audio { .. } => {
+                let session = self.audio_session.as_ref().ok_or_else(|| {
+                    BackendError::Unsupported(
+                        "this model directory has no `audio_model.onnx`, so audio input cannot be \
+                         embedded"
+                            .to_string(),
+                    )
+                })?;
+                let inputs = media::prepare_audio(item, tokens)?;
+                let length = inputs.input_ids.len();
+                let n_frames = inputs.n_frames;
+
+                let input_ids =
+                    ndarray::Array2::from_shape_vec((1, length), inputs.input_ids).e()?;
+                let attention_mask =
+                    ndarray::Array2::from_shape_vec((1, length), inputs.attention_mask).e()?;
+                let features = ndarray::Array3::from_shape_vec(
+                    (1, n_frames, media::audio::FEATURE_SIZE),
+                    inputs.features,
+                )
+                .e()?;
+                let features_mask =
+                    ndarray::Array2::from_shape_vec((1, n_frames), inputs.features_mask).e()?;
+
+                let ort_inputs = ort::inputs![
+                    "input_ids" => ort::value::Tensor::from_array(input_ids).e()?,
+                    "attention_mask" => ort::value::Tensor::from_array(attention_mask).e()?,
+                    "input_features" => ort::value::Tensor::from_array(features).e()?,
+                    "input_features_mask" => ort::value::Tensor::from_array(features_mask).e()?,
+                ];
+
+                let mut session = session.lock().unwrap();
+                let outputs = session.run(ort_inputs).e()?;
+                sentence_embedding(&outputs)?
+            }
+        };
+
+        let mut embeddings = HashMap::with_capacity_and_hasher(1, BuildNoHashHasher::default());
+        embeddings.insert(0, Embedding::Pooled(embedding));
+        Ok(embeddings)
     }
 
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError> {
@@ -780,6 +1033,36 @@ impl Backend for OrtBackend {
 
         Ok(predictions)
     }
+}
+
+/// Pull the single pooled vector out of a media graph's outputs.
+///
+/// Both media graphs emit `sentence_embedding` directly — already mean-pooled and L2-normalized
+/// inside the graph, norm exactly 1.0 — which is why the media path needs none of the pooling
+/// machinery the text path carries. `token_embeddings` is also exported, but a media request has
+/// no use for per-placeholder-token vectors, so it is ignored.
+fn sentence_embedding(outputs: &ort::session::SessionOutputs) -> Result<Vec<f32>, BackendError> {
+    let values = outputs
+        .get("sentence_embedding")
+        .ok_or_else(|| {
+            BackendError::Inference(
+                "the media graph did not return a `sentence_embedding` output".to_string(),
+            )
+        })?
+        .try_extract_array::<f32>()
+        .e()?;
+
+    let mut rows = values.rows().into_iter();
+    let row = match (rows.next(), rows.next()) {
+        (Some(row), None) => row,
+        _ => {
+            return Err(BackendError::Inference(format!(
+                "unexpected media sentence embedding shape: {:?}",
+                values.shape()
+            )))
+        }
+    };
+    Ok(row.to_vec())
 }
 
 fn insert_pooled_embeddings<T: Copy + Into<f32>>(
