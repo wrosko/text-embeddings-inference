@@ -626,8 +626,8 @@ impl OmniDebertaSelfAttention {
 
     /// The disentangled terms divided by `self.scale`, `(batch, heads, len, len)`.
     ///
-    /// `rel_embeddings` is the layer-normalized position table, `relative_pos` the two sets of
-    /// gather indices the encoder built (`c2p`, `p2c`), each `(batch, 1, len, len)` `u32`.
+    /// `rel_embeddings` is the layer-normalized position table, `relative_pos` the gather indices
+    /// the encoder built once for this position layout, already shaped `(batch, heads, len, len)`.
     fn position_bias(
         &self,
         query: &Tensor,
@@ -639,13 +639,6 @@ impl OmniDebertaSelfAttention {
             return Ok(None);
         }
         let rel_embeddings = rel_embeddings.unsqueeze(0)?;
-        let shape = (
-            query.dim(0)?,
-            self.num_attention_heads,
-            query.dim(D::Minus2)?,
-            key.dim(D::Minus2)?,
-        );
-
         let mut bias: Option<Tensor> = None;
         if self.is_c2p {
             let projection = if self.share_att_key {
@@ -664,8 +657,11 @@ impl OmniDebertaSelfAttention {
             // `(len, len)` bias, so the division is over 1024 rows rather than len x len entries.
             let pos_key = (pos_key.transpose(D::Minus1, D::Minus2)? / self.scale)?;
             let c2p = query.broadcast_matmul(&pos_key)?;
-            let index = relative_pos.c2p.broadcast_as(shape)?.contiguous()?;
-            bias = Some(c2p.gather(&index, D::Minus1)?);
+            let index = relative_pos
+                .c2p
+                .as_ref()
+                .ok_or_else(|| candle::Error::msg("c2p without its gather indices"))?;
+            bias = Some(c2p.gather(index, D::Minus1)?);
         }
         if self.is_p2c {
             let projection = if self.share_att_key {
@@ -678,9 +674,12 @@ impl OmniDebertaSelfAttention {
             let pos_query = self.split_heads(&projection.forward(&rel_embeddings)?)?;
             let pos_query = (pos_query.transpose(D::Minus1, D::Minus2)? / self.scale)?;
             let p2c = key.broadcast_matmul(&pos_query)?;
-            let index = relative_pos.p2c.broadcast_as(shape)?.contiguous()?;
+            let index = relative_pos
+                .p2c
+                .as_ref()
+                .ok_or_else(|| candle::Error::msg("p2c without its gather indices"))?;
             let p2c = p2c
-                .gather(&index, D::Minus1)?
+                .gather(index, D::Minus1)?
                 .transpose(D::Minus1, D::Minus2)?
                 .contiguous()?;
             bias = Some(match bias {
@@ -893,21 +892,25 @@ impl OmniDebertaLayer {
     }
 }
 
-/// The gather indices of the disentangled terms, `(batch, 1, len, len)` `u32`, built once per
-/// forward pass and reused by every layer that reads the same position layout.
+/// The gather indices of the disentangled terms, `(batch, heads, len, len)` `u32`.
+///
+/// Built once per forward pass and reused by every layer that reads the same position layout —
+/// `candle`'s `gather` wants an index of the output's own shape, so expanding and compacting these
+/// per layer would copy the same few megabytes `num_hidden_layers` times over. Only the terms
+/// `pos_att_type` actually names are materialized; the shipped checkpoints name `c2p` alone, so
+/// `p2c` stays `None` and costs nothing.
 struct RelativeIndices {
-    c2p: Tensor,
-    p2c: Tensor,
+    c2p: Option<Tensor>,
+    p2c: Option<Tensor>,
 }
 
 impl RelativeIndices {
     /// An empty placeholder for a model without relative attention.
-    fn none(device: &Device) -> Result<Self> {
-        let zeros = Tensor::zeros((1, 1, 1, 1), DType::U32, device)?;
-        Ok(Self {
-            c2p: zeros.clone(),
-            p2c: zeros,
-        })
+    fn none() -> Self {
+        Self {
+            c2p: None,
+            p2c: None,
+        }
     }
 
     /// `positions` is `(batch, len)` `i64`: the position each token occupies. For the ordinary
@@ -920,8 +923,11 @@ impl RelativeIndices {
         bucket_size: isize,
         span: usize,
         max_position: usize,
+        heads: usize,
+        terms: (bool, bool),
         device: &Device,
     ) -> Result<Self> {
+        let (batch, len) = positions.dims2()?;
         // relative[i][j] = position_i - position_j, log-bucketed.
         let relative = positions
             .unsqueeze(D::Minus1)?
@@ -933,13 +939,19 @@ impl RelativeIndices {
         };
         let span = span as f64;
         let limit = (2.0 * span - 1.0) as f32;
-        let c2p = (&relative + span)?.clamp(0f32, limit)?.to_dtype(DType::U32)?;
-        let p2c = (relative.neg()? + span)?
-            .clamp(0f32, limit)?
-            .to_dtype(DType::U32)?;
+        let shape = (batch, heads, len, len);
+        let expand = |index: Tensor| -> Result<Tensor> {
+            index
+                .clamp(0f32, limit)?
+                .to_dtype(DType::U32)?
+                .unsqueeze(1)?
+                .broadcast_as(shape)?
+                .contiguous()
+        };
+        let (is_c2p, is_p2c) = terms;
         Ok(Self {
-            c2p: c2p.unsqueeze(1)?,
-            p2c: p2c.unsqueeze(1)?,
+            c2p: is_c2p.then(|| expand((&relative + span)?)).transpose()?,
+            p2c: is_p2c.then(|| expand((relative.neg()? + span)?)).transpose()?,
         })
     }
 }
@@ -1052,10 +1064,11 @@ pub struct OmniDebertaModel {
     encoder: OmniDebertaEncoder,
     pooler: Linear,
     config: OmniDebertaConfig,
-    /// The 1-D relative indices, cached for the sequence length they were built at. Every text
-    /// request of the same length reuses them.
     position_span: usize,
     max_relative_positions: usize,
+    /// Which disentangled terms `pos_att_type` names, as `(c2p, p2c)`. Only those get gather
+    /// indices built.
+    terms: (bool, bool),
     pub device: Device,
     pub dtype: DType,
     span: tracing::Span,
@@ -1110,12 +1123,22 @@ impl OmniDebertaModel {
             None,
         );
 
+        let terms = if config.relative_attention {
+            (
+                config.pos_att_type.iter().any(|t| t == "c2p"),
+                config.pos_att_type.iter().any(|t| t == "p2c"),
+            )
+        } else {
+            (false, false)
+        };
+
         Ok(Self {
             embeddings,
             encoder,
             pooler,
             position_span: config.position_span(),
             max_relative_positions: config.max_relative_positions(),
+            terms,
             config: config.clone(),
             device: vb.device().clone(),
             dtype: vb.dtype(),
@@ -1312,23 +1335,39 @@ impl OmniDebertaModel {
             media,
         )?;
 
-        // Additive attention bias, `(batch, 1, len, len)`: a key is masked for every query of its
-        // sequence. `-1e9` is below anything the scores reach by more than any float can
-        // represent after `exp`, so the masked probability is exactly zero.
+        // Additive attention bias, `(batch, 1, 1, len)`: a key is masked for every query of its
+        // sequence. The magnitude is kept finite and inside the compute dtype's range rather than
+        // reaching for `-inf` or `f32::MIN`: scores here are O(100), so a gap of 1e4 already makes
+        // `exp` underflow to exactly zero, while `-inf` would turn a fully padded query row into
+        // NaN (`-inf` minus the row max) instead of a harmless row that is thrown away.
+        let masked = match self.dtype {
+            DType::F16 | DType::BF16 => 1e4f64,
+            _ => 1e9f64,
+        };
         let keys = mask.reshape((batch, 1, 1, len))?;
-        let attention_bias = ((keys.to_dtype(DType::F32)? - 1.0)? * 1e9)?.to_dtype(self.dtype)?;
+        let attention_bias = ((keys.to_dtype(DType::F32)? - 1.0)? * masked)?.to_dtype(self.dtype)?;
 
+        // One set of gather indices per position layout, shared by every layer that reads it.
+        // `positions` is broadcast over the batch for the ordinary layers (every sequence counts
+        // 0..len) but is per-sequence for the 2-D layers, where an image's patches form a grid.
+        let heads = self.config.num_attention_heads;
+        let terms = self.terms;
         let sequential = if self.config.relative_attention {
-            let order = Tensor::arange(0i64, len as i64, &self.device)?.unsqueeze(0)?;
+            let order = Tensor::arange(0i64, len as i64, &self.device)?
+                .unsqueeze(0)?
+                .broadcast_as((batch, len))?
+                .contiguous()?;
             RelativeIndices::build(
                 &order,
                 self.config.position_buckets,
                 self.position_span,
                 self.max_relative_positions,
+                heads,
+                terms,
                 &self.device,
             )?
         } else {
-            RelativeIndices::none(&self.device)?
+            RelativeIndices::none()
         };
         let grid = match (
             self.config.relative_attention,
@@ -1339,6 +1378,8 @@ impl OmniDebertaModel {
                 self.config.position_buckets,
                 self.position_span,
                 self.max_relative_positions,
+                heads,
+                terms,
                 &self.device,
             )?),
             _ => None,
