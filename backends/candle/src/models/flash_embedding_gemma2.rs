@@ -2,14 +2,15 @@ use crate::flash_attn::flash_attn_varlen;
 use crate::layers::{index_select, Linear, RMSNorm};
 use crate::models::embedding_gemma2::{
     chunked_attention, padding_bias, AttentionPlan, EmbeddingGemma2Attention, EmbeddingGemma2MLP,
-    EmbeddingGemma2PLE, EmbeddingGemma2PLEBlock, EmbeddingGemma2TextConfig, RotaryEmbedding,
+    EmbeddingGemma2Media, EmbeddingGemma2PLE, EmbeddingGemma2PLEBlock, EmbeddingGemma2TextConfig,
+    RotaryEmbedding,
 };
-use crate::models::{AttentionType, EmbeddingGemma2Config, Model};
+use crate::models::{AttentionType, EmbeddingGemma2Config, Model, PreparedMedia};
 
 use candle::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::{Embedding, Module, VarBuilder};
 use candle_rotary::apply_rotary_inplace;
-use text_embeddings_backend_core::{Batch, ModelType, Pool};
+use text_embeddings_backend_core::{Batch, MediaGeometry, ModelType, Pool};
 
 // NOTE: Flash Attention v2 supports head dimensions up to 256, so the full attention layers of
 // EmbeddingGemma2 (with a head dimension of 512) fall back to the padded chunked attention
@@ -253,6 +254,8 @@ pub struct FlashEmbeddingGemma2Model {
     rotary_full: RotaryEmbedding,
     rotary_sliding: RotaryEmbedding,
 
+    media: Option<EmbeddingGemma2Media>,
+
     pool: Pool,
 
     dtype: DType,
@@ -288,6 +291,7 @@ impl FlashEmbeddingGemma2Model {
             );
         }
 
+        let model_config = config;
         let config = &config.text_config;
         if config.layer_types.len() != config.num_hidden_layers {
             candle::bail!(
@@ -297,7 +301,7 @@ impl FlashEmbeddingGemma2Model {
             );
         }
 
-        // NOTE: Only the text tower is loaded, the vision and audio towers are ignored
+        let media = EmbeddingGemma2Media::load(vb.clone(), model_config, config.hidden_size)?;
         let vb = vb.pp("language_model");
 
         let embed_tokens = Embedding::new(
@@ -341,6 +345,7 @@ impl FlashEmbeddingGemma2Model {
             embedding_projection,
             rotary_full,
             rotary_sliding,
+            media,
             pool,
             dtype: vb.dtype(),
             device: vb.device().clone(),
@@ -363,27 +368,51 @@ impl FlashEmbeddingGemma2Model {
     pub fn forward(&self, batch: Batch) -> Result<(Option<Tensor>, Option<Tensor>)> {
         let _enter = self.span.enter();
 
-        let batch_size = batch.cumulative_seq_lengths.len() - 1;
         let shape = batch.input_ids.len();
         let max_s = batch.max_length as usize;
 
         // Create Cuda tensors
         let input_ids = Tensor::from_vec(batch.input_ids, shape, &self.device)?;
         let position_ids = Tensor::from_vec(batch.position_ids, shape, &self.device)?;
+
+        let inputs_embeds = (self.embed_tokens.forward(&input_ids)? * self.embed_scale)?;
+        self.forward_embeds(
+            inputs_embeds,
+            &position_ids,
+            &batch.cumulative_seq_lengths,
+            max_s,
+            &batch.pooled_indices,
+            &batch.raw_indices,
+        )
+    }
+
+    // NOTE: The text stack from the (possibly media-spliced) input embeddings on, over the
+    // unpadded `(num_tokens, hidden_size)` layout described by `cumulative_seq_lengths`
+    fn forward_embeds(
+        &self,
+        inputs_embeds: Tensor,
+        position_ids: &Tensor,
+        cumulative_seq_lengths: &[u32],
+        max_s: usize,
+        pooled_indices: &[u32],
+        raw_indices: &[u32],
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        let batch_size = cumulative_seq_lengths.len() - 1;
+        let shape = inputs_embeds.dim(0)?;
         let cu_seqlens = Tensor::from_vec(
-            batch.cumulative_seq_lengths.clone(),
+            cumulative_seq_lengths.to_vec(),
             batch_size + 1,
             &self.device,
         )?;
 
-        let (cos_full, sin_full) = self.cos_sin(&self.rotary_full, &position_ids)?;
-        let (cos_sliding, sin_sliding) = self.cos_sin(&self.rotary_sliding, &position_ids)?;
+        let (cos_full, sin_full) = self.cos_sin(&self.rotary_full, position_ids)?;
+        let (cos_sliding, sin_sliding) = self.cos_sin(&self.rotary_sliding, position_ids)?;
 
         let padding = if self.layers.iter().all(|layer| layer.uses_flash_attn()) {
             None
         } else {
             Some(Padding::new(
-                &batch.cumulative_seq_lengths,
+                cumulative_seq_lengths,
                 max_s,
                 self.dtype,
                 &self.device,
@@ -400,7 +429,6 @@ impl FlashEmbeddingGemma2Model {
             padding,
         };
 
-        let inputs_embeds = (self.embed_tokens.forward(&input_ids)? * self.embed_scale)?;
         let mut hidden_states = inputs_embeds.clone();
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -417,17 +445,16 @@ impl FlashEmbeddingGemma2Model {
             .forward(&outputs)?
             .to_dtype(DType::F32)?;
 
-        let has_pooling_requests = !batch.pooled_indices.is_empty();
-        let has_raw_requests = !batch.raw_indices.is_empty();
+        let has_pooling_requests = !pooled_indices.is_empty();
+        let has_raw_requests = !raw_indices.is_empty();
 
         let pooled_embeddings = if has_pooling_requests {
-            let results = batch
-                .pooled_indices
+            let results = pooled_indices
                 .iter()
                 .map(|&i| {
                     let i = i as usize;
-                    let start = batch.cumulative_seq_lengths[i] as usize;
-                    let length = batch.cumulative_seq_lengths[i + 1] as usize - start;
+                    let start = cumulative_seq_lengths[i] as usize;
+                    let length = cumulative_seq_lengths[i + 1] as usize - start;
                     match self.pool {
                         Pool::Mean => outputs.narrow(0, start, length)?.sum_keepdim(0)? / (length as f64),
                         Pool::LastToken => outputs.i(start + length - 1)?.unsqueeze(0),
@@ -445,10 +472,10 @@ impl FlashEmbeddingGemma2Model {
         let raw_embeddings = if has_raw_requests {
             if batch_size > 1 && has_pooling_requests {
                 let mut final_indices: Vec<u32> = Vec::with_capacity(shape);
-                for &i in &batch.raw_indices {
+                for &i in raw_indices {
                     let i = i as usize;
-                    let start = batch.cumulative_seq_lengths[i];
-                    let end = batch.cumulative_seq_lengths[i + 1];
+                    let start = cumulative_seq_lengths[i];
+                    let end = cumulative_seq_lengths[i + 1];
                     final_indices.extend(start..end);
                 }
 
@@ -467,6 +494,72 @@ impl FlashEmbeddingGemma2Model {
     }
 }
 
+impl FlashEmbeddingGemma2Model {
+    // NOTE: The unpadded counterpart of `EmbeddingGemma2Model::forward_media`: the items are
+    // concatenated into one flat token sequence, so a placeholder's scatter index is simply its
+    // flat token index and no padding rows exist at all
+    pub fn forward_media(&self, items: &[PreparedMedia]) -> Result<Tensor> {
+        let _enter = self.span.enter();
+
+        let media = match &self.media {
+            Some(media) => media,
+            None => candle::bail!("this checkpoint carries no vision or audio tower"),
+        };
+        if items.is_empty() {
+            candle::bail!("`forward_media` was given no items");
+        }
+
+        let (soft_tokens, placeholder_ids) = media.encode(items, self.dtype)?;
+
+        let total: usize = items.iter().map(|item| item.input_ids().len()).sum();
+        let mut input_ids = Vec::with_capacity(total);
+        let mut position_ids = Vec::with_capacity(total);
+        let mut keep = Vec::with_capacity(total);
+        let mut scatter_indices = Vec::new();
+        let mut cumulative_seq_lengths = Vec::with_capacity(items.len() + 1);
+        cumulative_seq_lengths.push(0u32);
+        let mut max_s = 0;
+        for (i, item) in items.iter().enumerate() {
+            let ids = item.input_ids();
+            max_s = max_s.max(ids.len());
+            for (j, &id) in ids.iter().enumerate() {
+                let is_placeholder = id == placeholder_ids[i];
+                if is_placeholder {
+                    scatter_indices.push(input_ids.len() as u32);
+                }
+                input_ids.push(id);
+                position_ids.push(j as u32);
+                keep.push(if is_placeholder { 0.0f32 } else { 1.0 });
+            }
+            cumulative_seq_lengths.push(input_ids.len() as u32);
+        }
+
+        let input_ids = Tensor::from_vec(input_ids, total, &self.device)?;
+        let position_ids = Tensor::from_vec(position_ids, total, &self.device)?;
+        let keep = Tensor::from_vec(keep, (total, 1), &self.device)?.to_dtype(self.dtype)?;
+        let n_scatter = scatter_indices.len();
+        let scatter_indices = Tensor::from_vec(scatter_indices, n_scatter, &self.device)?;
+
+        let inputs_embeds = (self.embed_tokens.forward(&input_ids)? * self.embed_scale)?
+            .broadcast_mul(&keep)?
+            .index_add(&scatter_indices, &Tensor::cat(&soft_tokens, 0)?, 0)?;
+
+        let pooled_indices: Vec<u32> = (0..items.len() as u32).collect();
+        let (pooled, _) = self.forward_embeds(
+            inputs_embeds,
+            &position_ids,
+            &cumulative_seq_lengths,
+            max_s,
+            &pooled_indices,
+            &[],
+        )?;
+        match pooled {
+            Some(pooled) => Ok(pooled),
+            None => candle::bail!("the text stack returned no pooled embeddings"),
+        }
+    }
+}
+
 impl Model for FlashEmbeddingGemma2Model {
     fn is_padded(&self) -> bool {
         false
@@ -474,5 +567,13 @@ impl Model for FlashEmbeddingGemma2Model {
 
     fn embed(&self, batch: Batch) -> Result<(Option<Tensor>, Option<Tensor>)> {
         self.forward(batch)
+    }
+
+    fn media_geometry(&self) -> Option<MediaGeometry> {
+        self.media.as_ref().and_then(|media| media.geometry())
+    }
+
+    fn embed_media(&self, items: &[PreparedMedia]) -> Result<Tensor> {
+        self.forward_media(items)
     }
 }

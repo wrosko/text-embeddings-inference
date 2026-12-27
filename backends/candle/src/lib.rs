@@ -14,13 +14,19 @@ use serde::{de::Deserializer, Deserialize};
 use std::collections::HashMap;
 use std::path::Path;
 use text_embeddings_backend_core::{
-    Backend, BackendError, Batch, Embedding, Embeddings, ModelType, Predictions,
+    Backend, BackendError, Batch, Embedding, Embeddings, MediaBatch, MediaGeometry, MediaKind,
+    ModelType, Predictions,
+};
+use text_embeddings_backend_media::{
+    audio::FEATURE_SIZE, gemma2_image::ImageConfig, prepare_audio, prepare_gemma2_image,
+    MediaTokenIds, MediaTokens,
 };
 
 #[cfg(feature = "cuda")]
 use crate::compute_cap::{
     compatible_compute_cap, get_compile_compute_cap, get_runtime_compute_cap,
 };
+pub use crate::models::PreparedMedia;
 use crate::models::{
     BertConfig, BertModel, DebertaV2Config, DebertaV2Model, Dense, DenseConfig, DenseLayer,
     DistilBertConfig, DistilBertModel, EmbeddingGemma2Config, EmbeddingGemma2Model, GTEConfig,
@@ -155,10 +161,19 @@ enum Config {
     Llama(LlamaConfig),
 }
 
+/// The byte-to-tensor front end for a model whose media towers loaded: the placeholder ids its
+/// prompts are framed with and the image processor settings, both resolved once at start-up.
+struct MediaFrontEnd {
+    geometry: MediaGeometry,
+    tokens: MediaTokens,
+    image_config: ImageConfig,
+}
+
 pub struct CandleBackend {
     device: Device,
     model: Box<dyn Model + Send>,
     dense_layers: Vec<Box<dyn DenseLayer + Send>>,
+    media: Option<MediaFrontEnd>,
 }
 
 impl CandleBackend {
@@ -232,6 +247,7 @@ impl CandleBackend {
             }
         }
 
+        let media_token_ids = MediaTokenIds::from_config_json(&config_value);
         let config: Config = serde_json::from_value(config_value)
             .context("Model is not supported")
             .map_err(|err| BackendError::Start(format!("{err:?}")))?;
@@ -660,11 +676,116 @@ impl CandleBackend {
             }
         }
 
+        let model = model?;
+
+        // The media front end exists exactly when the model loaded a media tower, so
+        // `media_geometry` and `embed_media` can never disagree about what is served
+        let media = match model.media_geometry() {
+            Some(geometry) => {
+                let tokens = MediaTokens::resolve(model_path, &media_token_ids, &geometry)?;
+                let image_config = match geometry {
+                    MediaGeometry::EmbeddingGemma2 {
+                        patch_size,
+                        pooling_kernel_size,
+                        max_soft_tokens,
+                    } => {
+                        ImageConfig::from_geometry(patch_size, pooling_kernel_size, max_soft_tokens)
+                    }
+                    MediaGeometry::OmniDeberta { .. } => {
+                        return Err(BackendError::Start(
+                            "the candle backend has no OmniDeBERTa media encoder".to_string(),
+                        ))
+                    }
+                };
+                tracing::info!("Media inputs are enabled with geometry {geometry:?}");
+                Some(MediaFrontEnd {
+                    geometry,
+                    tokens,
+                    image_config,
+                })
+            }
+            None => None,
+        };
+
         Ok(Self {
             device,
-            model: model?,
+            model,
             dense_layers,
+            media,
         })
+    }
+
+    /// Embed media items whose tensors are already prepared, bypassing the byte decoders.
+    ///
+    /// Returns one pooled embedding per item, in item order, with the Dense modules applied.
+    pub fn embed_media_tensors(
+        &self,
+        items: &[PreparedMedia],
+    ) -> Result<Vec<Vec<f32>>, BackendError> {
+        let mut pooled = self.model.embed_media(items).e()?;
+        for dense in &self.dense_layers {
+            pooled = dense.forward(&pooled).e()?;
+        }
+        pooled.to_dtype(DType::F32).e()?.to_vec2().e()
+    }
+
+    /// Decode one admitted payload into the tensors its tower takes.
+    fn prepare_media(
+        &self,
+        item: &text_embeddings_backend_core::MediaItem,
+    ) -> Result<PreparedMedia, BackendError> {
+        let front_end = self
+            .media
+            .as_ref()
+            .ok_or_else(|| text_embeddings_backend_core::unsupported_media("this model"))?;
+        let as_u32 = |ids: Vec<i64>| -> Result<Vec<u32>, BackendError> {
+            ids.into_iter()
+                .map(|id| {
+                    u32::try_from(id).map_err(|_| {
+                        BackendError::Inference(format!("placeholder token id {id} is not a u32"))
+                    })
+                })
+                .collect()
+        };
+        match item.kind {
+            MediaKind::Image { .. } => {
+                let inputs =
+                    prepare_gemma2_image(item, &front_end.tokens, &front_end.image_config)?;
+                let n_patches = inputs.n_patches;
+                let patch_dim = front_end.image_config.patch_dim();
+                Ok(PreparedMedia::Image {
+                    input_ids: as_u32(inputs.input_ids)?,
+                    pixel_values: candle::Tensor::from_vec(
+                        inputs.pixel_values,
+                        (1, n_patches, patch_dim),
+                        &self.device,
+                    )
+                    .e()?,
+                    position_ids: candle::Tensor::from_vec(
+                        inputs.position_ids,
+                        (1, n_patches, 2),
+                        &self.device,
+                    )
+                    .e()?,
+                })
+            }
+            MediaKind::Audio { .. } => {
+                let inputs = prepare_audio(item, &front_end.tokens)?;
+                let n_frames = inputs.n_frames;
+                let mask: Vec<u8> = inputs.features_mask.iter().map(|&m| m as u8).collect();
+                Ok(PreparedMedia::Audio {
+                    input_ids: as_u32(inputs.input_ids)?,
+                    input_features: candle::Tensor::from_vec(
+                        inputs.features,
+                        (1, n_frames, FEATURE_SIZE),
+                        &self.device,
+                    )
+                    .e()?,
+                    features_mask: candle::Tensor::from_vec(mask, (1, n_frames), &self.device)
+                        .e()?,
+                })
+            }
+        }
     }
 }
 
@@ -683,6 +804,31 @@ impl Backend for CandleBackend {
 
     fn is_padded(&self) -> bool {
         self.model.is_padded()
+    }
+
+    fn media_geometry(&self) -> Option<MediaGeometry> {
+        self.media.as_ref().map(|front_end| front_end.geometry)
+    }
+
+    fn embed_media(&self, batch: MediaBatch) -> Result<Embeddings, BackendError> {
+        if batch.is_empty() {
+            return Err(BackendError::Inference(
+                "`embed_media` was given an empty batch".to_string(),
+            ));
+        }
+        let items = batch
+            .items
+            .iter()
+            .map(|item| self.prepare_media(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pooled = self.embed_media_tensors(&items)?;
+
+        let mut embeddings =
+            HashMap::with_capacity_and_hasher(pooled.len(), BuildNoHashHasher::default());
+        for (i, e) in batch.pooled_indices.into_iter().zip(pooled) {
+            embeddings.insert(i as usize, Embedding::Pooled(e));
+        }
+        Ok(embeddings)
     }
 
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError> {

@@ -1,5 +1,8 @@
-//! Media (image / audio) preprocessing for the two multimodal ONNX layouts the ORT backend
-//! serves: **OmniDeBERTa** and **EmbeddingGemma 2**.
+//! Media (image / audio) preprocessing for the two multimodal layouts the backends serve:
+//! **OmniDeBERTa** and **EmbeddingGemma 2**.
+//!
+//! Model-agnostic and backend-agnostic: the ORT and candle backends both depend on this crate,
+//! which is why it knows nothing about either one's `Config` type — see [`MediaTokenIds`].
 //!
 //! Vendored, independently validated preprocessors plus the glue that turns a
 //! [`text_embeddings_backend_core::MediaItem`] into the tensors the graphs want:
@@ -57,7 +60,73 @@ use text_embeddings_backend_core::{
     WRAPPER_TOKENS_WITH_EMBED,
 };
 
-use crate::Config;
+/// The media placeholder ids `config.json` carries, as plain optionals.
+///
+/// This is the one thing [`MediaTokens::resolve`] needs from a backend's parsed config, and it is a
+/// struct of its own so the crate depends on no backend's `Config` type. Each backend fills it from
+/// whatever it already deserialised — or straight from the raw `config.json` through
+/// [`MediaTokenIds::from_config_json`]. Every field is optional: text-only models have none of them,
+/// and which subset a media model needs depends on its [`MediaGeometry`].
+///
+/// The `bos` / `eos` / `eoa` fields carry the *resolved* id, i.e. the same fallbacks the ORT
+/// backend's `Config` applies: top level first, then `text_config`, for `bos` and `eos`;
+/// `eoa_token_id` first, then `eoa_token_index`, for `eoa`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaTokenIds {
+    /// `bos_token_id`, top level or under `text_config`.
+    pub bos: Option<usize>,
+    /// `eos_token_id`, top level or under `text_config`.
+    pub eos: Option<usize>,
+    /// `embed_token_id` — OmniDeBERTa's `[EMBED]` marker; EmbeddingGemma 2 has none.
+    pub embed: Option<usize>,
+    /// `boi_token_id`.
+    pub boi: Option<usize>,
+    /// `eoi_token_id`.
+    pub eoi: Option<usize>,
+    /// `image_token_id`.
+    pub image: Option<usize>,
+    /// `boa_token_id`.
+    pub boa: Option<usize>,
+    /// `eoa_token_id`, or `eoa_token_index` as `google/embeddinggemma-2` spells it.
+    pub eoa: Option<usize>,
+    /// `audio_token_id`.
+    pub audio: Option<usize>,
+}
+
+impl MediaTokenIds {
+    /// Read the placeholder ids out of a parsed `config.json`.
+    ///
+    /// Mirrors the ORT backend's `Config` exactly: `bos_token_id` / `eos_token_id` are taken from
+    /// the top level first and from `text_config` only when the top level has none, and the
+    /// end-of-audio id is read as `eoa_token_id` first and `eoa_token_index` second. Anything that
+    /// is not a non-negative integer counts as absent, which is what `Option<usize>` deserialises
+    /// `null` to.
+    pub fn from_config_json(config: &serde_json::Value) -> Self {
+        let top = |key: &str| config.get(key).and_then(as_usize);
+        let text = |key: &str| {
+            config
+                .get("text_config")
+                .and_then(|text_config| text_config.get(key))
+                .and_then(as_usize)
+        };
+        Self {
+            bos: top("bos_token_id").or_else(|| text("bos_token_id")),
+            eos: top("eos_token_id").or_else(|| text("eos_token_id")),
+            embed: top("embed_token_id"),
+            boi: top("boi_token_id"),
+            eoi: top("eoi_token_id"),
+            image: top("image_token_id"),
+            boa: top("boa_token_id"),
+            eoa: top("eoa_token_id").or_else(|| top("eoa_token_index")),
+            audio: top("audio_token_id"),
+        }
+    }
+}
+
+/// A JSON number as a `usize`, or `None` for anything else.
+fn as_usize(value: &serde_json::Value) -> Option<usize> {
+    value.as_u64().and_then(|v| usize::try_from(v).ok())
+}
 
 /// Special-token ids for the media placeholder runs, resolved from the model directory.
 ///
@@ -180,13 +249,11 @@ impl Resolution {
 
 /// Resolves one named token against both sources.
 struct TokenResolver<'a> {
-    config: &'a Config,
     tokenizer_ids: &'a HashMap<String, i64>,
 }
 
 impl TokenResolver<'_> {
     fn resolve(&self, name: &str, from_config: Option<usize>) -> Result<i64, BackendError> {
-        let _ = self.config;
         Resolution {
             from_config: from_config.map(|v| v as i64),
             from_tokenizer: self.tokenizer_ids.get(name).copied(),
@@ -231,46 +298,45 @@ impl MediaTokens {
     /// Resolve every placeholder token id from the model directory, for the layout `geometry`
     /// names.
     ///
-    /// Reads `config.json` (already parsed, passed in) and, when present, `tokenizer_config.json`
-    /// plus `tokenizer.json`. Called once, only when a media graph was actually found, so a
-    /// text-only model never pays for the `tokenizer.json` parse.
+    /// Reads `config.json`'s ids (already parsed by the backend into `config`) and, when present,
+    /// `tokenizer_config.json` plus `tokenizer.json`. Called once, only when a media graph was
+    /// actually found, so a text-only model never pays for the `tokenizer.json` parse.
     ///
     /// The geometry decides *which* tokens are required. OmniDeBERTa needs an `[EMBED]` marker and
     /// EmbeddingGemma 2 has none, so asking for the union would make one of the two models fail to
     /// start on a token its prompt never contains.
     pub fn resolve(
         model_path: &Path,
-        config: &Config,
+        config: &MediaTokenIds,
         geometry: &MediaGeometry,
     ) -> Result<Self, BackendError> {
         let tokenizer_ids = Self::tokenizer_ids(model_path)?;
         let resolver = TokenResolver {
-            config,
             tokenizer_ids: &tokenizer_ids,
         };
 
         match geometry {
             MediaGeometry::OmniDeberta { .. } => Ok(MediaTokens::OmniDeberta(OmniDebertaTokens {
-                bos: resolver.resolve("bos_token", config.resolved_bos_token_id())?,
-                eos: resolver.resolve("eos_token", config.resolved_eos_token_id())?,
-                embed: resolver.resolve("embed_token", config.embed_token_id)?,
-                boi: resolver.resolve("boi_token", config.boi_token_id)?,
-                eoi: resolver.resolve("eoi_token", config.eoi_token_id)?,
-                image_patch: resolver.resolve("image_token", config.image_token_id)?,
-                boa: resolver.resolve("boa_token", config.boa_token_id)?,
-                eoa: resolver.resolve("eoa_token", config.resolved_eoa_token_id())?,
-                audio_frame: resolver.resolve("audio_token", config.audio_token_id)?,
+                bos: resolver.resolve("bos_token", config.bos)?,
+                eos: resolver.resolve("eos_token", config.eos)?,
+                embed: resolver.resolve("embed_token", config.embed)?,
+                boi: resolver.resolve("boi_token", config.boi)?,
+                eoi: resolver.resolve("eoi_token", config.eoi)?,
+                image_patch: resolver.resolve("image_token", config.image)?,
+                boa: resolver.resolve("boa_token", config.boa)?,
+                eoa: resolver.resolve("eoa_token", config.eoa)?,
+                audio_frame: resolver.resolve("audio_token", config.audio)?,
             })),
             MediaGeometry::EmbeddingGemma2 { .. } => {
                 Ok(MediaTokens::EmbeddingGemma2(Gemma2Tokens {
-                    bos: resolver.resolve("bos_token", config.resolved_bos_token_id())?,
-                    eos: resolver.resolve("eos_token", config.resolved_eos_token_id())?,
-                    boi: resolver.resolve("boi_token", config.boi_token_id)?,
-                    eoi: resolver.resolve("eoi_token", config.eoi_token_id)?,
-                    image: resolver.resolve("image_token", config.image_token_id)?,
-                    boa: resolver.resolve("boa_token", config.boa_token_id)?,
-                    eoa: resolver.resolve("eoa_token", config.resolved_eoa_token_id())?,
-                    audio: resolver.resolve("audio_token", config.audio_token_id)?,
+                    bos: resolver.resolve("bos_token", config.bos)?,
+                    eos: resolver.resolve("eos_token", config.eos)?,
+                    boi: resolver.resolve("boi_token", config.boi)?,
+                    eoi: resolver.resolve("eoi_token", config.eoi)?,
+                    image: resolver.resolve("image_token", config.image)?,
+                    boa: resolver.resolve("boa_token", config.boa)?,
+                    eoa: resolver.resolve("eoa_token", config.eoa)?,
+                    audio: resolver.resolve("audio_token", config.audio)?,
                 }))
             }
         }
@@ -542,7 +608,7 @@ pub fn prepare_audio(item: &MediaItem, tokens: &MediaTokens) -> Result<AudioInpu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TextConfig;
+    use serde_json::json;
     use text_embeddings_backend_core::{
         MediaDeclaration, WRAPPER_TOKENS_PLAIN, WRAPPER_TOKENS_WITH_EMBED,
     };
@@ -689,9 +755,78 @@ mod tests {
         ));
     }
 
+    /// `config.json` ids read through the raw-JSON helper follow the ORT `Config` fallbacks: top
+    /// level beats `text_config`, `eoa_token_id` beats `eoa_token_index`, and anything that is not
+    /// a non-negative integer is absent.
+    #[test]
+    fn config_json_ids_follow_the_resolved_fallbacks() {
+        // Flat OmniDeBERTa-style config: everything at the top level.
+        let flat = MediaTokenIds::from_config_json(&json!({
+            "bos_token_id": 1, "eos_token_id": 2, "embed_token_id": 128009,
+            "boi_token_id": 128001, "eoi_token_id": 128002, "image_token_id": 128011,
+            "boa_token_id": 128003, "eoa_token_id": 128004, "audio_token_id": 128012
+        }));
+        assert_eq!(
+            flat,
+            MediaTokenIds {
+                bos: Some(1),
+                eos: Some(2),
+                embed: Some(128_009),
+                boi: Some(128_001),
+                eoi: Some(128_002),
+                image: Some(128_011),
+                boa: Some(128_003),
+                eoa: Some(128_004),
+                audio: Some(128_012),
+            }
+        );
+
+        // Gemma-style: bos/eos nested, end-of-audio spelled `_index`, no embed token.
+        let nested = MediaTokenIds::from_config_json(&json!({
+            "text_config": {"bos_token_id": 2, "eos_token_id": 1, "pad_token_id": 0},
+            "boi_token_id": 255999, "eoi_token_id": 258882, "image_token_id": 258880,
+            "boa_token_id": 256000, "eoa_token_index": 258883, "audio_token_id": 258881
+        }));
+        assert_eq!(
+            nested,
+            MediaTokenIds {
+                bos: Some(2),
+                eos: Some(1),
+                embed: None,
+                boi: Some(255_999),
+                eoi: Some(258_882),
+                image: Some(258_880),
+                boa: Some(256_000),
+                eoa: Some(258_883),
+                audio: Some(258_881),
+            }
+        );
+
+        // Precedence: the top level wins over `text_config`; `_id` wins over `_index`; a `null`
+        // top-level value falls through to the nested one.
+        let both = MediaTokenIds::from_config_json(&json!({
+            "bos_token_id": 7, "eos_token_id": null,
+            "text_config": {"bos_token_id": 2, "eos_token_id": 1},
+            "eoa_token_id": 10, "eoa_token_index": 11
+        }));
+        assert_eq!(both.bos, Some(7));
+        assert_eq!(both.eos, Some(1));
+        assert_eq!(both.eoa, Some(10));
+
+        // Nothing at all, and the wrong JSON types, are absent rather than errors.
+        assert_eq!(
+            MediaTokenIds::from_config_json(&json!({})),
+            MediaTokenIds::default()
+        );
+        assert_eq!(
+            MediaTokenIds::from_config_json(&json!({"bos_token_id": "1", "eos_token_id": -1})),
+            MediaTokenIds::default()
+        );
+    }
+
     fn scratch_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "tei-ort-media-tokens-{name}-{}-{:?}",
+            "tei-media-tokens-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -739,22 +874,21 @@ mod tests {
         .expect("write tokenizer.json");
 
         // Config carries no ids: the tokenizer is the only source here.
-        let resolved =
-            MediaTokens::resolve(&dir, &Config::default(), &OMNI_GEOMETRY).expect("resolves");
+        let resolved = MediaTokens::resolve(&dir, &MediaTokenIds::default(), &OMNI_GEOMETRY)
+            .expect("resolves");
         assert_eq!(resolved, OMNI_IDS);
 
         // And with config.json agreeing, it still resolves to the same thing.
-        let config = Config {
-            bos_token_id: Some(1),
-            eos_token_id: Some(2),
-            embed_token_id: Some(128_009),
-            boi_token_id: Some(128_001),
-            eoi_token_id: Some(128_002),
-            image_token_id: Some(128_011),
-            boa_token_id: Some(128_003),
-            eoa_token_id: Some(128_004),
-            audio_token_id: Some(128_012),
-            ..Config::default()
+        let config = MediaTokenIds {
+            bos: Some(1),
+            eos: Some(2),
+            embed: Some(128_009),
+            boi: Some(128_001),
+            eoi: Some(128_002),
+            image: Some(128_011),
+            boa: Some(128_003),
+            eoa: Some(128_004),
+            audio: Some(128_012),
         };
         assert_eq!(
             MediaTokens::resolve(&dir, &config, &OMNI_GEOMETRY).expect("resolves"),
@@ -762,8 +896,8 @@ mod tests {
         );
 
         // One disagreement is enough to refuse.
-        let clash = Config {
-            image_token_id: Some(128_012),
+        let clash = MediaTokenIds {
+            image: Some(128_012),
             ..config
         };
         assert!(matches!(
@@ -814,25 +948,22 @@ mod tests {
 
         // Tokenizer alone.
         assert_eq!(
-            MediaTokens::resolve(&dir, &Config::default(), &GEMMA_GEOMETRY).expect("resolves"),
+            MediaTokens::resolve(&dir, &MediaTokenIds::default(), &GEMMA_GEOMETRY)
+                .expect("resolves"),
             GEMMA_IDS
         );
 
-        // With `config.json` agreeing, through the nested and oddly-spelled fields.
-        let config = Config {
-            text_config: Some(TextConfig {
-                bos_token_id: Some(2),
-                eos_token_id: Some(1),
-                pad_token_id: Some(0),
-            }),
-            boi_token_id: Some(255_999),
-            eoi_token_id: Some(258_882),
-            image_token_id: Some(258_880),
-            boa_token_id: Some(256_000),
-            eoa_token_index: Some(258_883),
-            audio_token_id: Some(258_881),
-            ..Config::default()
-        };
+        // With `config.json` agreeing, through the nested and oddly-spelled fields — read from the
+        // raw JSON, the way a backend without a typed config for them would.
+        let config = MediaTokenIds::from_config_json(&json!({
+            "text_config": {"bos_token_id": 2, "eos_token_id": 1, "pad_token_id": 0},
+            "boi_token_id": 255999,
+            "eoi_token_id": 258882,
+            "image_token_id": 258880,
+            "boa_token_id": 256000,
+            "eoa_token_index": 258883,
+            "audio_token_id": 258881
+        }));
         assert_eq!(
             MediaTokens::resolve(&dir, &config, &GEMMA_GEOMETRY).expect("resolves"),
             GEMMA_IDS

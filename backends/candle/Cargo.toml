@@ -20,6 +20,7 @@ candle-layer-norm = { workspace = true, optional = true }
 candle-rotary = { workspace = true, optional = true }
 nohash-hasher = { workspace = true }
 text-embeddings-backend-core = { path = "../core" }
+text-embeddings-backend-media = { path = "../media" }
 tracing = { workspace = true }
 safetensors = "^0.4"
 thiserror = { workspace = true }
