@@ -1,11 +1,10 @@
 use crate::flash_attn::flash_attn_varlen;
 use crate::layers::{index_select, Linear, RMSNorm};
 use crate::models::embedding_gemma2::{
-    chunked_attention, padding_bias, AttentionPlan, AttentionType, EmbeddingGemma2Attention,
-    EmbeddingGemma2MLP, EmbeddingGemma2PLE, EmbeddingGemma2PLEBlock, EmbeddingGemma2TextConfig,
-    RotaryEmbedding,
+    chunked_attention, padding_bias, AttentionPlan, EmbeddingGemma2Attention, EmbeddingGemma2MLP,
+    EmbeddingGemma2PLE, EmbeddingGemma2PLEBlock, EmbeddingGemma2TextConfig, RotaryEmbedding,
 };
-use crate::models::{EmbeddingGemma2Config, Model};
+use crate::models::{AttentionType, EmbeddingGemma2Config, Model};
 
 use candle::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::{Embedding, Module, VarBuilder};

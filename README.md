@@ -93,7 +93,7 @@ Below are some examples of the currently supported models:
 | N/A       | 434M                   | Alibaba GTE    | [Alibaba-NLP/gte-large-en-v1.5](https://hf.co/Alibaba-NLP/gte-large-en-v1.5)                     |
 | N/A       | 396M                   | ModernBERT     | [answerdotai/ModernBERT-large](https://hf.co/answerdotai/ModernBERT-large)                       |
 | N/A       | 340M                   | Qwen3          | [voyageai/voyage-4-nano](https://hf.co/voyageai/voyage-4-nano)                                   |
-| N/A       | 270M (text)            | EmbedGemma2    | [google/embeddinggemma-2](https://hf.co/google/embeddinggemma-2)                                 |
+| N/A       | 270M (text)            | EmbeddingGemma2 | [google/embeddinggemma-2](https://hf.co/google/embeddinggemma-2)                                 |
 | N/A       | 137M                   | JinaBERT       | [jinaai/jina-embeddings-v2-base-en](https://hf.co/jinaai/jina-embeddings-v2-base-en)             |
 | N/A       | 137M                   | JinaBERT       | [jinaai/jina-embeddings-v2-base-code](https://hf.co/jinaai/jina-embeddings-v2-base-code)         |
 
