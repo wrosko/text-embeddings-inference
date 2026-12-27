@@ -452,7 +452,14 @@ impl OmniDebertaEmbeddings {
                         .image_stem
                         .as_ref()
                         .ok_or_else(|| candle::Error::msg("this model has no image stem"))?;
-                    let patches = stem.forward(&pixel_values.to_dtype(embeddings.dtype())?)?;
+                    // A caller holding host tensors (the fixture tests, a different front end) is
+                    // explicitly supported, so the stem inputs are moved here rather than assumed
+                    // to be on the model's device already — the same seam the EmbeddingGemma 2
+                    // towers use.
+                    let pixel_values = pixel_values
+                        .to_device(embeddings.device())?
+                        .to_dtype(embeddings.dtype())?;
+                    let patches = stem.forward(&pixel_values)?;
                     let hidden = patches.dim(D::Minus1)?;
                     let patches = patches.reshape(((), hidden))?;
                     embeddings = scatter_rows(&embeddings, modality_ids, IMAGE, &patches)?;
@@ -465,8 +472,12 @@ impl OmniDebertaEmbeddings {
                         .audio_stem
                         .as_ref()
                         .ok_or_else(|| candle::Error::msg("this model has no audio stem"))?;
+                    let input_features = input_features
+                        .to_device(embeddings.device())?
+                        .to_dtype(embeddings.dtype())?;
+                    let features_mask = features_mask.to_device(embeddings.device())?;
                     let frames = stem
-                        .forward(&input_features.to_dtype(embeddings.dtype())?, features_mask)?
+                        .forward(&input_features, &features_mask)?
                         .to_dtype(embeddings.dtype())?;
                     embeddings = scatter_rows(&embeddings, modality_ids, AUDIO, &frames)?;
                 }
