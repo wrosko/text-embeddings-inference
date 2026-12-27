@@ -1106,8 +1106,12 @@ async fn embed_all(
 
 /// Get Embeddings for non-text input.
 ///
-/// One media item per request — see `MediaBudgetError::TooManyItems` for why. The response is the
-/// same envelope `/embed` uses: a list of vectors, one per input.
+/// Up to `MAX_MEDIA_ITEMS_PER_REQUEST` items per request, each embedded as its own sequence. The
+/// response is the same envelope `/embed` uses: a list of vectors, one per input, in input order.
+///
+/// Items are batched with each other *and* with the items of other in-flight requests, bounded by
+/// `--max-batch-tokens` and `--max-batch-requests`, so sending one item per request concurrently
+/// is just as fast as sending them in one request.
 #[utoipa::path(
 post,
 tag = "Text Embeddings Inference",
@@ -1236,39 +1240,40 @@ async fn embed_media(
     //
     // Only now are any bytes read. `media_token_budget` has already passed, which is the whole
     // point of the ordering: the declaration gates the decode, never the other way round.
-    let input = inputs
-        .into_iter()
-        .next()
-        .expect("the budget admitted a non-empty batch. This is a bug.");
-    let mime_type = input.mime_type().to_string();
-    let declaration = declarations[0];
+    let mut items = Vec::with_capacity(inputs.len());
+    let mut compute_chars = 0usize;
+    for (input, declaration) in inputs.into_iter().zip(&declarations) {
+        let mime_type = input.mime_type().to_string();
 
-    let data = input.source().decode().map_err(|err| {
-        let message = format!("could not read the media payload: {err}");
-        tracing::error!("{message}");
-        metrics::counter!("te_request_failure", "err" => "validation").increment(1);
-        ErrorResponse {
-            error: message,
-            error_type: ErrorType::Validation,
-        }
-    })?;
-    let compute_chars = data.len();
+        let data = input.source().decode().map_err(|err| {
+            let message = format!("could not read the media payload: {err}");
+            tracing::error!("{message}");
+            metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+            ErrorResponse {
+                error: message,
+                error_type: ErrorType::Validation,
+            }
+        })?;
+        compute_chars += data.len();
 
-    let item = MediaItem::new(declaration, &geometry, mime_type, data).map_err(|err| {
-        // Unreachable: `media_token_budget` above computed the same number from the same
-        // declaration and the same geometry. Mapped rather than unwrapped so a future divergence
-        // is a 422, not a panic in a request handler.
-        tracing::error!("{err}");
-        metrics::counter!("te_request_failure", "err" => "validation").increment(1);
-        ErrorResponse {
-            error: err.to_string(),
-            error_type: ErrorType::Validation,
-        }
-    })?;
+        items.push(
+            MediaItem::new(*declaration, &geometry, mime_type, data).map_err(|err| {
+                // Unreachable: `media_token_budget` above computed the same number from the same
+                // declaration and the same geometry. Mapped rather than unwrapped so a future
+                // divergence is a 422, not a panic in a request handler.
+                tracing::error!("{err}");
+                metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+                ErrorResponse {
+                    error: err.to_string(),
+                    error_type: ErrorType::Validation,
+                }
+            })?,
+        );
+    }
 
     let permit = infer.try_acquire_permit().map_err(ErrorResponse::from)?;
-    let response = infer
-        .embed_media(item, normalize, permit)
+    let responses = infer
+        .embed_media(items, normalize, permit)
         .await
         .map_err(ErrorResponse::from)?;
 
@@ -1276,21 +1281,34 @@ async fn embed_media(
 
     // `x-compute-characters` is the decoded payload size in bytes — there are no characters in a
     // PNG — and `x-compute-tokens` is the sequence length the request was admitted for, which the
-    // backend also built for an image and never exceeded for a clip.
+    // backend also built for an image and never exceeded for a clip. The durations are summed the
+    // way `/embed` sums them over a client batch: every item was queued and inferred separately.
+    let (tokenization, queue_time, inference) = responses.iter().fold(
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO),
+        |(t, q, i), r| {
+            (
+                t + r.metadata.tokenization,
+                q + r.metadata.queue,
+                i + r.metadata.inference,
+            )
+        },
+    );
     let metadata = ResponseMetadata::new(
         compute_chars,
         compute_tokens,
         start_time,
-        response.metadata.tokenization,
-        response.metadata.queue,
-        response.metadata.inference,
+        tokenization,
+        queue_time,
+        inference,
     );
     metadata.record_span(&span);
     metadata.record_metrics();
 
     Ok((
         HeaderMap::from(metadata),
-        Json(EmbedMediaResponse(vec![response.results])),
+        Json(EmbedMediaResponse(
+            responses.into_iter().map(|r| r.results).collect(),
+        )),
     ))
 }
 

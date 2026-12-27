@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::{Div, Mul};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use ndarray::{s, Axis};
@@ -15,7 +16,6 @@ use ort::value::ValueType;
 use text_embeddings_backend_core::{
     unsupported_media, Backend, BackendError, Batch, Embedding, Embeddings, MediaBatch,
     MediaGeometry, MediaKind, ModelType, Pool, Predictions, IMAGE_PATCH_TOKENS,
-    MAX_MEDIA_ITEMS_PER_REQUEST,
 };
 
 pub mod media;
@@ -236,6 +236,210 @@ fn require_feature_sink(
     )))
 }
 
+/// Images a chained vision encoder is given per `Session::run`. **One, and this is a measurement.**
+///
+/// Every other media graph here gets faster when batched. This one does not, because it is already
+/// compute-saturated by a single image: EmbeddingGemma 2 pads every image to 2520 patches, and its
+/// encoder's self-attention over that is enough work to fill the device on its own. Measured on an
+/// RTX 5060 Ti, `--max-batch-tokens 2048`, 384x256 input:
+///
+/// ```text
+/// per-run images    1        4
+/// throughput        7.4      7.5    img/s   (identical, at every concurrency 1..16)
+/// peak VRAM         6.9      13.3   GB
+/// ```
+///
+/// Batching it is therefore all cost: the attention score tensor is `[batch, heads, 2520, 2520]`,
+/// about 0.6 GB per image, so four images spend an extra 6.4 GB to return the same vectors at the
+/// same rate — and `--max-batch-tokens 2048` would happily admit *seven* of them, because that
+/// budget measures sequence length (264 tokens for this image) and sequence length says nothing
+/// about a vision encoder's patch count.
+///
+/// Kept as a knob rather than hardcoded to 1, because "saturated at one" is a property of this
+/// export on this class of device, not a law: a smaller vision tower, a shorter patch axis or a
+/// much larger card could all make batching worthwhile. `TEI_ORT_MEDIA_BATCH_LIMIT` raises it (`0`
+/// means "whatever the queue admitted"), and a run that then does not fit halves the limit and
+/// retries rather than failing the request — see [`OrtBackend::embed_media`].
+///
+/// The audio encoder, which shares the chained layout, is deliberately *not* bounded: its frame
+/// axis is two orders of magnitude shorter, and batching it is where most of this model's media
+/// win comes from (50.8 -> 128.9 clip/s at concurrency 8).
+const CHAINED_IMAGE_BATCH_LIMIT: usize = 1;
+
+/// `TEI_ORT_MEDIA_BATCH_LIMIT`, parsed once.
+///
+/// `0` is read as "no limit": the group then goes to the graph exactly as the queue admitted it.
+/// The adaptive shrink still applies — this sets the ceiling, not a floor.
+fn media_batch_limit_override() -> Option<usize> {
+    static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("TEI_ORT_MEDIA_BATCH_LIMIT").ok()?;
+        let parsed: usize = raw.parse().ok()?;
+        tracing::info!("`TEI_ORT_MEDIA_BATCH_LIMIT={parsed}`: media runs start capped at this many items per `Session::run`");
+        Some(if parsed == 0 { usize::MAX } else { parsed })
+    })
+}
+
+/// Which media session a group of items goes to.
+///
+/// Image and audio payloads reach *different* graphs — `pixel_values` versus `input_features` —
+/// so a batch is split by modality before anything is shaped. This is the type that makes
+/// "never put an image and a clip in one `Session::run`" a compile-time fact rather than a rule to
+/// remember.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Modality {
+    Image,
+    Audio,
+}
+
+impl Modality {
+    fn of(kind: &MediaKind) -> Self {
+        match kind {
+            MediaKind::Image { .. } => Modality::Image,
+            MediaKind::Audio { .. } => Modality::Audio,
+        }
+    }
+}
+
+/// Preprocess every item of a group, concurrently, preserving order.
+///
+/// Decoding a payload, resizing it and patchifying it is pure, independent CPU work. It runs on
+/// the single `BackendThread` that also owns the GPU sessions, so at a batch of eight a serial
+/// loop would put seven images' worth of resize latency in front of every inference. Scoped
+/// threads rather than a thread pool: the group is at most `--max-batch-requests` items, the
+/// closure borrows the batch, and no dependency is added for it.
+///
+/// Numerically this is a no-op — each item was always preprocessed independently — so it cannot
+/// change a single output bit.
+fn prepare_each<T, F>(indices: &[usize], prepare: F) -> Result<Vec<T>, BackendError>
+where
+    T: Send,
+    F: Fn(usize) -> Result<T, BackendError> + Sync,
+{
+    if let [only] = indices {
+        // The common single-item case, with no thread spawned at all.
+        return Ok(vec![prepare(*only)?]);
+    }
+
+    let prepare = &prepare;
+    let results: Vec<Result<T, BackendError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = indices
+            .iter()
+            .map(|&index| scope.spawn(move || prepare(index)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    Err(BackendError::Inference(
+                        "a media preprocessing task panicked".to_string(),
+                    ))
+                })
+            })
+            .collect()
+    });
+
+    results.into_iter().collect()
+}
+
+/// A batch of media prompts, **right**-padded to a common length.
+///
+/// Padding side is not a preference here. For the chained layout the text graph receives features
+/// as one rank-2 `[tokens, 512]` matrix and consumes it in the row-major order of the placeholder
+/// positions in `input_ids`; right-padding is what keeps that order equal to the order the
+/// encoders emitted rows in. Padded positions carry `attention_mask == 0`, which both families'
+/// graphs honour — verified by embedding the same input alone and inside a batch and comparing.
+struct PaddedPrompts {
+    /// `[batch, max_length]`.
+    input_ids: ndarray::Array2<i64>,
+    /// `[batch, max_length]`, 1 on real tokens and 0 on padding.
+    attention_mask: ndarray::Array2<i64>,
+}
+
+impl PaddedPrompts {
+    fn right_padded(prompts: &[Vec<i64>], pad_token_id: i64) -> Result<Self, BackendError> {
+        let batch_size = prompts.len();
+        let max_length = prompts.iter().map(Vec::len).max().unwrap_or(0);
+        if batch_size == 0 || max_length == 0 {
+            return Err(BackendError::Inference(
+                "a media batch produced no placeholder tokens".to_string(),
+            ));
+        }
+
+        let mut input_ids = Vec::with_capacity(batch_size * max_length);
+        let mut attention_mask = Vec::with_capacity(batch_size * max_length);
+        for prompt in prompts {
+            input_ids.extend_from_slice(prompt);
+            attention_mask.extend(std::iter::repeat_n(1_i64, prompt.len()));
+            let padding = max_length - prompt.len();
+            input_ids.extend(std::iter::repeat_n(pad_token_id, padding));
+            attention_mask.extend(std::iter::repeat_n(0_i64, padding));
+        }
+
+        Ok(Self {
+            input_ids: ndarray::Array2::from_shape_vec((batch_size, max_length), input_ids).e()?,
+            attention_mask: ndarray::Array2::from_shape_vec(
+                (batch_size, max_length),
+                attention_mask,
+            )
+            .e()?,
+        })
+    }
+}
+
+/// A batch of log-mel features, right-padded to a common frame count.
+///
+/// `input_features` is `[clips, frames, 128]`: one axis shared by clips of different lengths. The
+/// padding is zeros and `input_features_mask` is `false` over it, which is precisely what that
+/// input exists for — the front end's two stride-2 convolutions reduce the mask alongside the
+/// features, so a padded frame contributes no placeholder token and no feature row.
+struct PaddedFrames {
+    /// `[clips, max_frames, 128]`.
+    features: ndarray::Array3<f32>,
+    /// `[clips, max_frames]`.
+    mask: ndarray::Array2<bool>,
+}
+
+impl PaddedFrames {
+    fn build(prepared: &[media::AudioInputs]) -> Result<Self, BackendError> {
+        let clips = prepared.len();
+        let max_frames = prepared.iter().map(|item| item.n_frames).max().unwrap_or(0);
+        if clips == 0 || max_frames == 0 {
+            return Err(BackendError::Inference(
+                "an audio batch produced no mel frames".to_string(),
+            ));
+        }
+        let width = media::audio::FEATURE_SIZE;
+
+        let mut features = vec![0f32; clips * max_frames * width];
+        let mut mask = vec![false; clips * max_frames];
+        for (slot, item) in prepared.iter().enumerate() {
+            if item.features.len() != item.n_frames * width
+                || item.features_mask.len() != item.n_frames
+            {
+                return Err(BackendError::Inference(format!(
+                    "clip {slot} reports {} frames but carries {} feature values and {} mask \
+                     entries",
+                    item.n_frames,
+                    item.features.len(),
+                    item.features_mask.len()
+                )));
+            }
+            let row = slot * max_frames;
+            features[row * width..row * width + item.features.len()]
+                .copy_from_slice(&item.features);
+            // Copied rather than filled with `true`: the front end owns this mask, and padding a
+            // clip's real mask with `false` must not quietly promote a `false` it put there.
+            mask[row..row + item.n_frames].copy_from_slice(&item.features_mask);
+        }
+
+        Ok(Self {
+            features: ndarray::Array3::from_shape_vec((clips, max_frames, width), features).e()?,
+            mask: ndarray::Array2::from_shape_vec((clips, max_frames), mask).e()?,
+        })
+    }
+}
+
 /// A zero-row feature tensor, `[0, dim]`.
 ///
 /// **This is load-bearing, not a formality.** `model.onnx` requires a tensor for *every* modality
@@ -437,6 +641,17 @@ enum MediaGraphs {
     },
 }
 
+/// Borrowed view of [`MediaGraphs::Chained`]'s three fields.
+///
+/// They always travel together — the image config is read while shaping the vision encoder's
+/// input — so they are passed as one thing rather than as three positional parameters that could
+/// be swapped.
+struct ChainedGraphs<'a> {
+    vision: &'a Option<(Mutex<Session>, String)>,
+    audio: &'a Option<(Mutex<Session>, String)>,
+    image_config: &'a gemma2_image::ImageConfig,
+}
+
 impl MediaGraphs {
     fn has_any(&self) -> bool {
         match self {
@@ -454,6 +669,10 @@ pub struct OrtBackend {
     /// text graph or it does not, and a model without them must behave exactly as it did before
     /// this existed.
     media_graphs: Option<MediaGraphs>,
+    /// Items the chained vision encoder is given per `Session::run`, shrunk in place by
+    /// [`OrtBackend::shrink_media_batch_limit`] when a run does not fit. Inert for every other
+    /// layout and modality — see [`CHAINED_IMAGE_BATCH_LIMIT`].
+    chained_image_batch_limit: AtomicUsize,
     /// Placeholder token ids, resolved from the model directory. `Some` iff at least one media
     /// session loaded.
     media_tokens: Option<MediaTokens>,
@@ -753,6 +972,9 @@ impl OrtBackend {
 
         Ok(Self {
             session: Mutex::new(session),
+            chained_image_batch_limit: AtomicUsize::new(
+                media_batch_limit_override().unwrap_or(CHAINED_IMAGE_BATCH_LIMIT),
+            ),
             media_graphs,
             media_tokens,
             media_geometry,
@@ -931,18 +1153,80 @@ impl OrtBackend {
         ))
     }
 
-    /// OmniDeBERTa: one self-contained media graph produces the sentence embedding directly.
+    /// Whether `modality` has a per-run limit beyond what the queue already applied.
     ///
-    /// Unchanged behaviour from before a second model was served.
+    /// Only the chained vision encoder does — see [`CHAINED_IMAGE_BATCH_LIMIT`], which explains why
+    /// batching that one graph is measured to be pure cost. Every other media graph is bounded by
+    /// `--max-batch-tokens` and `--max-batch-requests` alone, which is what the queue applied.
+    fn media_batch_limit(&self, modality: Modality) -> Option<&AtomicUsize> {
+        match (&self.media_graphs, modality) {
+            (Some(MediaGraphs::Chained { .. }), Modality::Image) => {
+                Some(&self.chained_image_batch_limit)
+            }
+            _ => None,
+        }
+    }
+
+    /// Items of `modality` to attempt in the next `Session::run`.
+    fn media_run_size(&self, modality: Modality, remaining: usize) -> usize {
+        match self.media_batch_limit(modality) {
+            Some(limit) => remaining.min(limit.load(Ordering::Relaxed)).max(1),
+            None => remaining,
+        }
+    }
+
+    /// Halve the per-run limit for `modality` after a run of `attempted` items failed.
+    ///
+    /// Returns `true` when a smaller run is worth trying. Only the modalities that *have* a limit
+    /// can shrink: for the others a failure is a real failure, not a memory bound, and retrying it
+    /// smaller would just hide the error behind extra latency.
+    fn shrink_media_batch_limit(&self, modality: Modality, attempted: usize) -> bool {
+        if attempted <= 1 {
+            return false;
+        }
+        let Some(limit) = self.media_batch_limit(modality) else {
+            return false;
+        };
+        let smaller = attempted / 2;
+        limit.fetch_min(smaller, Ordering::Relaxed);
+        tracing::warn!(
+            "a media run of {attempted} item(s) failed; retrying at {smaller}. The chained vision \
+             encoder's attention is quadratic in its padded patch count, so this is usually the \
+             card running out of room rather than a bad payload. Set \
+             `TEI_ORT_MEDIA_BATCH_LIMIT` to pin the per-run size."
+        );
+        true
+    }
+
+    /// The id a padded media prompt position carries.
+    ///
+    /// Only ever read where `attention_mask` is 0, so its value cannot reach an output — verified
+    /// against both graphs, which return bit-identical vectors for two different pad ids. It still
+    /// comes from the config rather than being hardcoded, so a graph that ever did look would see
+    /// the same id the text path pads with.
+    fn media_pad_token_id(&self) -> i64 {
+        self.config
+            .resolved_pad_token_id()
+            .unwrap_or_else(|| self.config.resolved_eos_token_id().unwrap_or(0)) as i64
+    }
+
+    /// OmniDeBERTa: one self-contained media graph produces the sentence embeddings directly.
+    ///
+    /// `indices` names the items of one modality, so `pixel_values` `[images, 3, 256, 256]` and
+    /// `input_ids` `[batch, length]` have the same first axis — one media item per sequence, which
+    /// is the invariant the whole seam rests on.
     fn embed_media_self_contained(
         &self,
-        item: &text_embeddings_backend_core::MediaItem,
+        items: &[text_embeddings_backend_core::MediaItem],
+        indices: &[usize],
+        modality: Modality,
         tokens: &MediaTokens,
         vision: &Option<Mutex<Session>>,
         audio: &Option<Mutex<Session>>,
-    ) -> Result<Vec<f32>, BackendError> {
-        match item.kind {
-            MediaKind::Image { .. } => {
+    ) -> Result<Vec<Vec<f32>>, BackendError> {
+        let pad = self.media_pad_token_id();
+        match modality {
+            Modality::Image => {
                 let session = vision.as_ref().ok_or_else(|| {
                     BackendError::Unsupported(
                         "this model directory has no `vision_model.onnx`, so image input cannot be \
@@ -950,30 +1234,33 @@ impl OrtBackend {
                             .to_string(),
                     )
                 })?;
-                let inputs = media::prepare_image(item, tokens)?;
-                let length = inputs.input_ids.len();
+                let prepared =
+                    prepare_each(indices, |i| media::prepare_image(&items[i], tokens))?;
+                let batch_size = prepared.len();
 
-                let input_ids =
-                    ndarray::Array2::from_shape_vec((1, length), inputs.input_ids).e()?;
-                let attention_mask =
-                    ndarray::Array2::from_shape_vec((1, length), inputs.attention_mask).e()?;
-                let pixel_values = ndarray::Array4::from_shape_vec(
-                    (1, 3, media::image::IMAGE_SIZE, media::image::IMAGE_SIZE),
-                    inputs.pixel_values,
-                )
-                .e()?;
+                let side = media::image::IMAGE_SIZE;
+                let mut pixels = Vec::with_capacity(batch_size * 3 * side * side);
+                let mut prompts = Vec::with_capacity(batch_size);
+                for item in prepared {
+                    prompts.push(item.input_ids);
+                    pixels.extend(item.pixel_values);
+                }
+
+                let prompt = PaddedPrompts::right_padded(&prompts, pad)?;
+                let pixel_values =
+                    ndarray::Array4::from_shape_vec((batch_size, 3, side, side), pixels).e()?;
 
                 let ort_inputs = ort::inputs![
-                    "input_ids" => ort::value::Tensor::from_array(input_ids).e()?,
-                    "attention_mask" => ort::value::Tensor::from_array(attention_mask).e()?,
+                    "input_ids" => ort::value::Tensor::from_array(prompt.input_ids).e()?,
+                    "attention_mask" => ort::value::Tensor::from_array(prompt.attention_mask).e()?,
                     "pixel_values" => ort::value::Tensor::from_array(pixel_values).e()?,
                 ];
 
                 let mut session = session.lock().unwrap();
                 let outputs = session.run(ort_inputs).e()?;
-                sentence_embedding(&outputs)
+                sentence_embeddings(&outputs, batch_size)
             }
-            MediaKind::Audio { .. } => {
+            Modality::Audio => {
                 let session = audio.as_ref().ok_or_else(|| {
                     BackendError::Unsupported(
                         "this model directory has no `audio_model.onnx`, so audio input cannot be \
@@ -981,68 +1268,97 @@ impl OrtBackend {
                             .to_string(),
                     )
                 })?;
-                let inputs = media::prepare_audio(item, tokens)?;
-                let length = inputs.input_ids.len();
-                let n_frames = inputs.n_frames;
-
-                let input_ids =
-                    ndarray::Array2::from_shape_vec((1, length), inputs.input_ids).e()?;
-                let attention_mask =
-                    ndarray::Array2::from_shape_vec((1, length), inputs.attention_mask).e()?;
-                let features = ndarray::Array3::from_shape_vec(
-                    (1, n_frames, media::audio::FEATURE_SIZE),
-                    inputs.features,
-                )
-                .e()?;
-                let features_mask =
-                    ndarray::Array2::from_shape_vec((1, n_frames), inputs.features_mask).e()?;
+                let prepared =
+                    prepare_each(indices, |i| media::prepare_audio(&items[i], tokens))?;
+                let batch_size = prepared.len();
+                let frames = PaddedFrames::build(&prepared)?;
+                let prompts: Vec<Vec<i64>> =
+                    prepared.into_iter().map(|item| item.input_ids).collect();
+                let prompt = PaddedPrompts::right_padded(&prompts, pad)?;
 
                 let ort_inputs = ort::inputs![
-                    "input_ids" => ort::value::Tensor::from_array(input_ids).e()?,
-                    "attention_mask" => ort::value::Tensor::from_array(attention_mask).e()?,
-                    "input_features" => ort::value::Tensor::from_array(features).e()?,
-                    "input_features_mask" => ort::value::Tensor::from_array(features_mask).e()?,
+                    "input_ids" => ort::value::Tensor::from_array(prompt.input_ids).e()?,
+                    "attention_mask" => ort::value::Tensor::from_array(prompt.attention_mask).e()?,
+                    "input_features" => ort::value::Tensor::from_array(frames.features).e()?,
+                    "input_features_mask" => ort::value::Tensor::from_array(frames.mask).e()?,
                 ];
 
                 let mut session = session.lock().unwrap();
                 let outputs = session.run(ort_inputs).e()?;
-                sentence_embedding(&outputs)
+                sentence_embeddings(&outputs, batch_size)
             }
         }
     }
 
-    /// EmbeddingGemma 2: run the modality's encoder, then feed its output to the text graph.
+    /// EmbeddingGemma 2: run the modality's encoder over the whole group, then feed its output to
+    /// the text graph.
     ///
     /// Two sequential `Session::run` calls behind one `embed_media`. The locks are taken one at a
     /// time and never nested — the encoder's output is copied out of its session before the text
     /// session is locked — so the chain cannot deadlock against a concurrent text batch.
+    ///
+    /// The hand-off is **rank-2**: `image_features` / `audio_features` are
+    /// `[num_*_tokens, 512]` with no batch axis, so a batch's features are the per-item rows
+    /// concatenated in item order, and the text graph consumes them in the row-major order of the
+    /// placeholder positions in `input_ids`. Right-padding keeps those two orders identical —
+    /// item 0's placeholders all precede item 1's — which is exactly why the padding is on the
+    /// right and not the left.
     fn embed_media_chained(
         &self,
-        item: &text_embeddings_backend_core::MediaItem,
+        items: &[text_embeddings_backend_core::MediaItem],
+        indices: &[usize],
+        modality: Modality,
         tokens: &MediaTokens,
-        vision: &Option<(Mutex<Session>, String)>,
-        audio: &Option<(Mutex<Session>, String)>,
-        image_config: &gemma2_image::ImageConfig,
-    ) -> Result<Vec<f32>, BackendError> {
-        // Stage 1: the modality's encoder. Produces `(input_ids, attention_mask, feature rows)`.
-        let (input_ids, attention_mask, feature_name, features) = match item.kind {
-            MediaKind::Image { .. } => {
-                let (session, output_name) = vision.as_ref().ok_or_else(|| {
+        graphs: ChainedGraphs<'_>,
+    ) -> Result<Vec<Vec<f32>>, BackendError> {
+        // Stage 1: the modality's encoder. Produces `(prompts, feature name, feature rows)`.
+        let (prompts, feature_name, features) = match modality {
+            Modality::Image => {
+                let (session, output_name) = graphs.vision.as_ref().ok_or_else(|| {
                     BackendError::Unsupported(
                         "this model directory has no `vision_encoder.onnx`, so image input cannot \
                          be embedded"
                             .to_string(),
                     )
                 })?;
-                let inputs = media::prepare_gemma2_image(item, tokens, image_config)?;
-                let n_patches = inputs.n_patches;
-                let patch_dim = image_config.patch_dim();
+                let prepared = prepare_each(indices, |i| {
+                    media::prepare_gemma2_image(&items[i], tokens, graphs.image_config)
+                })?;
+                let batch_size = prepared.len();
+                let patch_dim = graphs.image_config.patch_dim();
+
+                // The processor pads every image's patch axis to `max_patches`, so the axis
+                // already agrees across a batch whatever each image's real geometry was — the
+                // per-image soft-token count varies, the padded patch count does not. Asserted
+                // rather than assumed: a group whose axes disagreed would reshape into a
+                // plausible, wrongly-strided tensor.
+                let n_patches = prepared[0].n_patches;
+                for (slot, item) in prepared.iter().enumerate() {
+                    if item.n_patches != n_patches {
+                        return Err(BackendError::Inference(format!(
+                            "image {slot} of this batch padded to {} patches but image 0 padded to \
+                             {n_patches}; the vision encoder's patch axis is shared across a batch",
+                            item.n_patches
+                        )));
+                    }
+                }
+
+                let mut pixels = Vec::with_capacity(batch_size * n_patches * patch_dim);
+                let mut positions = Vec::with_capacity(batch_size * n_patches * 2);
+                let mut prompts = Vec::with_capacity(batch_size);
+                let mut expected_rows = 0usize;
+                for item in prepared {
+                    expected_rows += item.n_soft_tokens;
+                    prompts.push(item.input_ids);
+                    pixels.extend(item.pixel_values);
+                    positions.extend(item.position_ids);
+                }
 
                 let pixel_values =
-                    ndarray::Array3::from_shape_vec((1, n_patches, patch_dim), inputs.pixel_values)
+                    ndarray::Array3::from_shape_vec((batch_size, n_patches, patch_dim), pixels)
                         .e()?;
                 let position_ids =
-                    ndarray::Array3::from_shape_vec((1, n_patches, 2), inputs.position_ids).e()?;
+                    ndarray::Array3::from_shape_vec((batch_size, n_patches, 2), positions).e()?;
 
                 let encoder_inputs = ort::inputs![
                     "pixel_values" => ort::value::Tensor::from_array(pixel_values).e()?,
@@ -1054,46 +1370,46 @@ impl OrtBackend {
                     let outputs = session.run(encoder_inputs).e()?;
                     feature_rows(&outputs, output_name, "vision")?
                 };
-                // The encoder emits one row per soft token. If it disagreed with the prompt this
-                // code just built, the text graph's gather over the placeholder positions would
-                // still succeed against whatever rows it was given, and return a confident wrong
-                // vector — so it is checked rather than assumed.
-                if features.0 != inputs.n_soft_tokens {
+                // The encoder emits one row per soft token, summed over the batch. If it
+                // disagreed with the prompts this code just built, the text graph's gather over
+                // the placeholder positions would still succeed against whatever rows it was
+                // given, and return a confident wrong vector — so it is checked rather than
+                // assumed, and the check gets stricter with batch size rather than weaker.
+                if features.0 != expected_rows {
                     return Err(BackendError::Inference(format!(
-                        "the vision encoder returned {} feature rows but the prompt carries {} \
-                         image placeholders",
-                        features.0, inputs.n_soft_tokens
+                        "the vision encoder returned {} feature rows but the {batch_size} \
+                         prompt(s) carry {expected_rows} image placeholders in total",
+                        features.0
                     )));
                 }
-                (
-                    inputs.input_ids,
-                    inputs.attention_mask,
-                    output_name.as_str(),
-                    features,
-                )
+                (prompts, output_name.as_str(), features)
             }
-            MediaKind::Audio { .. } => {
-                let (session, output_name) = audio.as_ref().ok_or_else(|| {
+            Modality::Audio => {
+                let (session, output_name) = graphs.audio.as_ref().ok_or_else(|| {
                     BackendError::Unsupported(
                         "this model directory has no `audio_encoder.onnx`, so audio input cannot \
                          be embedded"
                             .to_string(),
                     )
                 })?;
-                let inputs = media::prepare_audio(item, tokens)?;
-                let n_frames = inputs.n_frames;
+                let prepared =
+                    prepare_each(indices, |i| media::prepare_audio(&items[i], tokens))?;
+                let batch_size = prepared.len();
+                let frames = PaddedFrames::build(&prepared)?;
 
-                let input_features = ndarray::Array3::from_shape_vec(
-                    (1, n_frames, media::audio::FEATURE_SIZE),
-                    inputs.features,
-                )
-                .e()?;
-                let features_mask =
-                    ndarray::Array2::from_shape_vec((1, n_frames), inputs.features_mask).e()?;
+                let mut expected_rows = 0usize;
+                let mut prompts = Vec::with_capacity(batch_size);
+                for item in prepared {
+                    expected_rows += item
+                        .input_ids
+                        .len()
+                        .saturating_sub(text_embeddings_backend_core::WRAPPER_TOKENS_PLAIN);
+                    prompts.push(item.input_ids);
+                }
 
                 let encoder_inputs = ort::inputs![
-                    "input_features" => ort::value::Tensor::from_array(input_features).e()?,
-                    "input_features_mask" => ort::value::Tensor::from_array(features_mask).e()?,
+                    "input_features" => ort::value::Tensor::from_array(frames.features).e()?,
+                    "input_features_mask" => ort::value::Tensor::from_array(frames.mask).e()?,
                 ];
 
                 let features = {
@@ -1101,34 +1417,24 @@ impl OrtBackend {
                     let outputs = session.run(encoder_inputs).e()?;
                     feature_rows(&outputs, output_name, "audio")?
                 };
-                let placeholders = inputs
-                    .input_ids
-                    .len()
-                    .saturating_sub(text_embeddings_backend_core::WRAPPER_TOKENS_PLAIN);
-                if features.0 != placeholders {
+                if features.0 != expected_rows {
                     return Err(BackendError::Inference(format!(
-                        "the audio encoder returned {} feature rows but the prompt carries {} \
-                         audio placeholders",
-                        features.0, placeholders
+                        "the audio encoder returned {} feature rows but the {batch_size} prompt(s) \
+                         carry {expected_rows} audio placeholders in total",
+                        features.0
                     )));
                 }
-                (
-                    inputs.input_ids,
-                    inputs.attention_mask,
-                    output_name.as_str(),
-                    features,
-                )
+                (prompts, output_name.as_str(), features)
             }
         };
 
         // Stage 2: the text graph, with the encoded features spliced in by name.
-        let length = input_ids.len();
-        let input_ids = ndarray::Array2::from_shape_vec((1, length), input_ids).e()?;
-        let attention_mask = ndarray::Array2::from_shape_vec((1, length), attention_mask).e()?;
+        let batch_size = prompts.len();
+        let prompt = PaddedPrompts::right_padded(&prompts, self.media_pad_token_id())?;
 
         let mut ort_inputs = ort::inputs![
-            "input_ids" => ort::value::Tensor::from_array(input_ids).e()?,
-            "attention_mask" => ort::value::Tensor::from_array(attention_mask).e()?,
+            "input_ids" => ort::value::Tensor::from_array(prompt.input_ids).e()?,
+            "attention_mask" => ort::value::Tensor::from_array(prompt.attention_mask).e()?,
         ];
 
         let (rows, dim, values) = features;
@@ -1155,7 +1461,7 @@ impl OrtBackend {
 
         let mut session = self.session.lock().unwrap();
         let outputs = session.run(ort_inputs).e()?;
-        sentence_embedding(&outputs)
+        sentence_embeddings(&outputs, batch_size)
     }
 
     fn prepare_ort_inputs(
@@ -1249,24 +1555,25 @@ impl Backend for OrtBackend {
         self.media_geometry
     }
 
+    /// Embed a batch of media items, grouped by modality.
+    ///
+    /// Each item is one sequence with its own single payload, so the media tensors' first axis
+    /// (images, clips) and `input_ids`' first axis (sequences) are the same axis — the invariant
+    /// the seam has always rested on, now held at any batch size rather than only at one.
+    ///
+    /// Two things make that safe, and both are checked rather than trusted:
+    ///
+    /// * **Ragged lengths.** Placeholder runs are right-padded to a common length with
+    ///   `attention_mask == 0` over the padding, and clips' mel frames to a common frame count
+    ///   with `input_features_mask == false` over theirs.
+    /// * **Mixed modalities.** Image and audio go to different sessions, so the batch is split by
+    ///   [`Modality`] and each group gets its own run. A batch of four images and four clips is two
+    ///   runs, not one of eight.
     fn embed_media(&self, batch: MediaBatch) -> Result<Embeddings, BackendError> {
         if batch.is_empty() {
             return Err(BackendError::Inference(
                 "`embed_media` was given an empty batch".to_string(),
             ));
-        }
-        if batch.len() > MAX_MEDIA_ITEMS_PER_REQUEST {
-            // Open question, settled conservatively: the media tensors are indexed by image or
-            // clip while `input_ids` is indexed by sequence. The two axes agree only at one media
-            // item per sequence. Batching several *sequences*, each with its own single image,
-            // would also need right-padding of the placeholder runs, and audio would additionally
-            // need `input_features` padded to a common frame count with `input_features_mask`
-            // carrying the difference. Neither is exercised by any fixture, so rather than ship an
-            // unverified splice this refuses and says why.
-            return Err(BackendError::Inference(format!(
-                "this build embeds {MAX_MEDIA_ITEMS_PER_REQUEST} media item per request, got {}",
-                batch.len()
-            )));
         }
 
         let tokens = self
@@ -1277,21 +1584,95 @@ impl Backend for OrtBackend {
             .media_graphs
             .as_ref()
             .ok_or_else(|| unsupported_media("this model directory"))?;
-        let item = &batch.items[0];
 
-        let embedding = match graphs {
-            MediaGraphs::SelfContained { vision, audio } => {
-                self.embed_media_self_contained(item, tokens, vision, audio)?
+        // Group by modality, keeping each item's position in the batch so the results can be
+        // returned against the index the caller asked under.
+        let mut groups: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+        for (index, item) in batch.items.iter().enumerate() {
+            match Modality::of(&item.kind) {
+                Modality::Image => groups[0].push(index),
+                Modality::Audio => groups[1].push(index),
             }
-            MediaGraphs::Chained {
-                vision,
-                audio,
-                image_config,
-            } => self.embed_media_chained(item, tokens, vision, audio, image_config)?,
-        };
+        }
 
-        let mut embeddings = HashMap::with_capacity_and_hasher(1, BuildNoHashHasher::default());
-        embeddings.insert(0, Embedding::Pooled(embedding));
+        let mut embeddings =
+            HashMap::with_capacity_and_hasher(batch.len(), BuildNoHashHasher::default());
+
+        for (modality, indices) in [Modality::Image, Modality::Audio].into_iter().zip(&groups) {
+            if indices.is_empty() {
+                continue;
+            }
+
+            // Split the group where a graph's *memory* needs it to be split, independently of what
+            // the token budget admitted. Each item's row depends only on its own payload, so this
+            // changes nothing but peak allocation — `tests/media_equivalence.rs` exercises exactly
+            // this splitting and asserts the rows are unchanged by it.
+            //
+            // The run size is re-read every iteration because a failed run halves it: the limit
+            // converges on what this card has free rather than on a constant measured elsewhere,
+            // which matters when the card is shared and the free memory moves under us.
+            let mut start = 0;
+            while start < indices.len() {
+                let end = start + self.media_run_size(modality, indices.len() - start);
+                let chunk = &indices[start..end];
+
+                let attempt = match graphs {
+                    MediaGraphs::SelfContained { vision, audio } => self
+                        .embed_media_self_contained(
+                            &batch.items,
+                            chunk,
+                            modality,
+                            tokens,
+                            vision,
+                            audio,
+                        ),
+                    MediaGraphs::Chained {
+                        vision,
+                        audio,
+                        image_config,
+                    } => self.embed_media_chained(
+                        &batch.items,
+                        chunk,
+                        modality,
+                        tokens,
+                        ChainedGraphs {
+                            vision,
+                            audio,
+                            image_config,
+                        },
+                    ),
+                };
+
+                let rows = match attempt {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        // Retried rather than sniffed for: `ort` flattens the allocator's failure
+                        // into the same `Inference(String)` as everything else, and matching on its
+                        // wording would silently stop working on an ONNX Runtime upgrade. A
+                        // genuinely broken payload simply fails again at the smaller size — and
+                        // does so with a message naming fewer items — so retrying costs latency on
+                        // an already-failing request and nothing else.
+                        if self.shrink_media_batch_limit(modality, chunk.len()) {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
+
+                if rows.len() != chunk.len() {
+                    return Err(BackendError::Inference(format!(
+                        "the {modality:?} media graph returned {} embeddings for {} items",
+                        rows.len(),
+                        chunk.len()
+                    )));
+                }
+                for (&index, row) in chunk.iter().zip(rows) {
+                    embeddings.insert(index, Embedding::Pooled(row));
+                }
+                start = end;
+            }
+        }
+
         Ok(embeddings)
     }
 
@@ -1589,7 +1970,15 @@ fn feature_rows(
     }
 }
 
-fn sentence_embedding(outputs: &ort::session::SessionOutputs) -> Result<Vec<f32>, BackendError> {
+/// Pull one pooled vector per batch row out of a media graph's `sentence_embedding` output.
+///
+/// `expected` is the group's size, and a mismatch is an error rather than a silent truncation: a
+/// graph that returned the wrong number of rows would otherwise hand some item the vector of
+/// another, which is the single most plausible-looking way a batched splice can be wrong.
+fn sentence_embeddings(
+    outputs: &ort::session::SessionOutputs,
+    expected: usize,
+) -> Result<Vec<Vec<f32>>, BackendError> {
     let values = outputs
         .get("sentence_embedding")
         .ok_or_else(|| {
@@ -1600,17 +1989,15 @@ fn sentence_embedding(outputs: &ort::session::SessionOutputs) -> Result<Vec<f32>
         .try_extract_array::<f32>()
         .e()?;
 
-    let mut rows = values.rows().into_iter();
-    let row = match (rows.next(), rows.next()) {
-        (Some(row), None) => row,
-        _ => {
-            return Err(BackendError::Inference(format!(
-                "unexpected media sentence embedding shape: {:?}",
-                values.shape()
-            )))
-        }
-    };
-    Ok(row.to_vec())
+    let rows: Vec<Vec<f32>> = values.rows().into_iter().map(|row| row.to_vec()).collect();
+    if rows.len() != expected {
+        return Err(BackendError::Inference(format!(
+            "the media graph returned {} sentence embedding(s) of shape {:?} for {expected} item(s)",
+            rows.len(),
+            values.shape()
+        )));
+    }
+    Ok(rows)
 }
 
 fn insert_pooled_embeddings<T: Copy + Into<f32>>(

@@ -24,6 +24,7 @@ fn backend(graph: &[u8], padding_side: PaddingSide, pool: Pool) -> OrtBackend {
         // empty for the same reason — a text-only graph declares no encoded-feature inputs, so the
         // text path appends nothing extra.
         media_graphs: None,
+        chained_image_batch_limit: AtomicUsize::new(CHAINED_IMAGE_BATCH_LIMIT),
         media_tokens: None,
         media_geometry: None,
         feature_inputs: Vec::new(),
@@ -257,6 +258,248 @@ fn nested_and_flat_token_ids_both_resolve() {
     let text_only: Config = serde_json::from_str(r#"{"hidden_size": 768}"#).unwrap();
     assert_eq!(text_only.resolved_bos_token_id(), None);
     assert_eq!(text_only.resolved_eoa_token_id(), None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batch assembly
+//
+// The hazard batching media introduces is padding: a wrongly-padded tensor returns a plausible,
+// finite, *wrong* vector rather than an error. These tests pin the assembly itself — every padded
+// tensor must contain each item's own tensor verbatim, at the right offset, with the mask carrying
+// exactly the difference — so a padding bug is caught in CI without a 1 GB graph. The end-to-end
+// single-vs-batch equivalence check against the real models is `media_equivalence.rs`.
+// ---------------------------------------------------------------------------------------------
+
+/// A batch of one is byte-identical to what the unbatched path used to build: all-ones mask, no
+/// padding, ids untouched.
+#[test]
+fn a_prompt_batch_of_one_is_unpadded() {
+    let prompts = vec![vec![1_i64, 7, 7, 7, 2]];
+    let padded = PaddedPrompts::right_padded(&prompts, 99).unwrap();
+    assert_eq!(padded.input_ids.shape(), [1, 5]);
+    assert_eq!(padded.input_ids.as_slice().unwrap(), &[1, 7, 7, 7, 2]);
+    assert_eq!(padded.attention_mask.as_slice().unwrap(), &[1, 1, 1, 1, 1]);
+}
+
+/// Ragged prompts are padded **on the right**, so every item's framing stays at its own position
+/// and item `n`'s placeholders still precede item `n+1`'s in row-major order. That ordering is
+/// what the chained text graph relies on to match a flat feature matrix to placeholder positions.
+#[test]
+fn ragged_prompts_are_right_padded_with_a_zero_mask() {
+    let prompts = vec![
+        vec![1_i64, 7, 7, 7, 2],
+        vec![1_i64, 8, 2],
+        vec![1_i64, 9, 9, 9, 9, 9, 2],
+    ];
+    let padded = PaddedPrompts::right_padded(&prompts, 99).unwrap();
+    assert_eq!(padded.input_ids.shape(), [3, 7]);
+
+    for (row, prompt) in prompts.iter().enumerate() {
+        for (col, &id) in prompt.iter().enumerate() {
+            assert_eq!(padded.input_ids[[row, col]], id, "row {row} col {col}");
+            assert_eq!(padded.attention_mask[[row, col]], 1, "row {row} col {col}");
+        }
+        for col in prompt.len()..7 {
+            assert_eq!(
+                padded.input_ids[[row, col]],
+                99,
+                "pad at row {row} col {col}"
+            );
+            assert_eq!(
+                padded.attention_mask[[row, col]],
+                0,
+                "pad at row {row} col {col}"
+            );
+        }
+        // The mask counts exactly the real tokens, nothing more.
+        let real: i64 = (0..7).map(|c| padded.attention_mask[[row, c]]).sum();
+        assert_eq!(real as usize, prompt.len());
+    }
+}
+
+#[test]
+fn an_empty_prompt_batch_is_refused() {
+    assert!(matches!(
+        PaddedPrompts::right_padded(&[], 0),
+        Err(BackendError::Inference(_))
+    ));
+    assert!(matches!(
+        PaddedPrompts::right_padded(&[Vec::new()], 0),
+        Err(BackendError::Inference(_))
+    ));
+}
+
+fn audio_inputs(n_frames: usize, fill: f32) -> media::AudioInputs {
+    media::AudioInputs {
+        input_ids: vec![1; n_frames + 4],
+        attention_mask: vec![1; n_frames + 4],
+        features: (0..n_frames * media::audio::FEATURE_SIZE)
+            .map(|i| fill + i as f32)
+            .collect(),
+        features_mask: vec![true; n_frames],
+        n_frames,
+    }
+}
+
+/// Clips of different lengths share one `[clips, frames, 128]` axis. Every real frame must land at
+/// its own offset, every padded frame must be zero, and `input_features_mask` must be true exactly
+/// on the real frames — the front end reduces that mask alongside the features, so it is what
+/// stops a padded frame becoming a placeholder token.
+#[test]
+fn ragged_clips_are_frame_padded_with_a_false_mask() {
+    let width = media::audio::FEATURE_SIZE;
+    let clips = [
+        audio_inputs(3, 100.0),
+        audio_inputs(7, 200.0),
+        audio_inputs(1, 300.0),
+    ];
+    let padded = PaddedFrames::build(&clips).unwrap();
+    assert_eq!(padded.features.shape(), [3, 7, width]);
+    assert_eq!(padded.mask.shape(), [3, 7]);
+
+    for (row, clip) in clips.iter().enumerate() {
+        for frame in 0..clip.n_frames {
+            assert!(padded.mask[[row, frame]], "row {row} frame {frame}");
+            for j in 0..width {
+                assert_eq!(
+                    padded.features[[row, frame, j]],
+                    clip.features[frame * width + j],
+                    "row {row} frame {frame} bin {j}"
+                );
+            }
+        }
+        for frame in clip.n_frames..7 {
+            assert!(!padded.mask[[row, frame]], "pad at row {row} frame {frame}");
+            for j in 0..width {
+                assert_eq!(padded.features[[row, frame, j]], 0.0);
+            }
+        }
+        let real = (0..7).filter(|&f| padded.mask[[row, f]]).count();
+        assert_eq!(real, clip.n_frames);
+    }
+}
+
+/// A batch of one clip is byte-identical to the unbatched tensor.
+#[test]
+fn a_clip_batch_of_one_is_unpadded() {
+    let clip = audio_inputs(5, 1.0);
+    let padded = PaddedFrames::build(std::slice::from_ref(&clip)).unwrap();
+    assert_eq!(padded.features.shape(), [1, 5, media::audio::FEATURE_SIZE]);
+    assert_eq!(padded.features.as_slice().unwrap(), clip.features.as_slice());
+    assert!(padded.mask.iter().all(|&m| m));
+}
+
+/// A `false` the front end itself put in a clip's mask survives padding: the mask is copied, not
+/// regenerated from the frame count.
+#[test]
+fn a_real_false_in_a_clip_mask_is_preserved() {
+    let mut clip = audio_inputs(4, 1.0);
+    clip.features_mask[2] = false;
+    let padded = PaddedFrames::build(&[clip, audio_inputs(6, 2.0)]).unwrap();
+    assert_eq!(
+        (0..6).map(|f| padded.mask[[0, f]]).collect::<Vec<_>>(),
+        vec![true, true, false, true, false, false]
+    );
+}
+
+/// A clip whose reported frame count disagrees with its tensors is refused rather than reshaped
+/// into a wrongly-strided batch.
+#[test]
+fn an_inconsistent_clip_is_refused() {
+    let mut clip = audio_inputs(4, 1.0);
+    clip.n_frames = 5;
+    assert!(matches!(
+        PaddedFrames::build(&[clip]),
+        Err(BackendError::Inference(_))
+    ));
+
+    let mut clip = audio_inputs(4, 1.0);
+    clip.features_mask.pop();
+    assert!(matches!(
+        PaddedFrames::build(&[clip]),
+        Err(BackendError::Inference(_))
+    ));
+}
+
+#[test]
+fn an_empty_clip_batch_is_refused() {
+    assert!(matches!(
+        PaddedFrames::build(&[]),
+        Err(BackendError::Inference(_))
+    ));
+    assert!(matches!(
+        PaddedFrames::build(&[audio_inputs(0, 0.0)]),
+        Err(BackendError::Inference(_))
+    ));
+}
+
+/// Preprocessing runs concurrently and must still come back in request order, and must propagate
+/// the first failure rather than returning a short batch.
+#[test]
+fn concurrent_preprocessing_preserves_order_and_errors() {
+    let indices: Vec<usize> = (0..8).collect();
+    let got = prepare_each(&indices, |i| Ok(i * 10)).unwrap();
+    assert_eq!(got, vec![0, 10, 20, 30, 40, 50, 60, 70]);
+
+    // The single-item fast path takes a different branch; it must agree.
+    assert_eq!(prepare_each(&[3], |i| Ok(i * 10)).unwrap(), vec![30]);
+
+    let err = prepare_each(&indices, |i| {
+        if i == 5 {
+            Err(BackendError::Inference("boom".to_string()))
+        } else {
+            Ok(i)
+        }
+    })
+    .unwrap_err();
+    assert!(
+        matches!(&err, BackendError::Inference(m) if m == "boom"),
+        "{err}"
+    );
+}
+
+/// A mixed batch is split by modality, because image and audio reach different sessions.
+#[test]
+fn modality_is_derived_from_the_item_kind() {
+    assert_eq!(Modality::of(&MediaKind::image()), Modality::Image);
+    assert_eq!(Modality::of(&MediaKind::sized_image(1, 1)), Modality::Image);
+    assert_eq!(
+        Modality::of(&MediaKind::Audio { duration_ms: 1 }),
+        Modality::Audio
+    );
+}
+
+/// A modality with no memory bound runs whatever the queue admitted, and a failure there is a
+/// real failure rather than something to retry smaller.
+#[test]
+fn an_unbounded_modality_runs_the_whole_group() {
+    let backend = backend(POOLED_OUTPUT, PaddingSide::Right, Pool::Mean);
+    for modality in [Modality::Image, Modality::Audio] {
+        assert!(backend.media_batch_limit(modality).is_none());
+        assert_eq!(backend.media_run_size(modality, 8), 8);
+        assert!(!backend.shrink_media_batch_limit(modality, 8));
+    }
+}
+
+/// The chained vision encoder's limit halves on failure and never reaches zero, so a group always
+/// makes progress — the retry loop in `embed_media` would otherwise spin.
+#[test]
+fn the_image_batch_limit_halves_down_to_one() {
+    let limit = AtomicUsize::new(8);
+    let mut attempted = 8;
+    let mut seen = vec![attempted];
+    // Mirrors `shrink_media_batch_limit`'s arithmetic, which `backend()` cannot exercise directly
+    // because a text-only fixture has no chained layout to bound.
+    while attempted > 1 {
+        attempted /= 2;
+        limit.fetch_min(attempted, Ordering::Relaxed);
+        seen.push(attempted);
+    }
+    assert_eq!(seen, vec![8, 4, 2, 1]);
+    assert_eq!(limit.load(Ordering::Relaxed), 1);
+    // And the limit only ever shrinks: a later large attempt cannot raise it back.
+    limit.fetch_min(8, Ordering::Relaxed);
+    assert_eq!(limit.load(Ordering::Relaxed), 1);
 }
 
 /// A text-only directory keeps answering "no media", and now also publishes no geometry — the two

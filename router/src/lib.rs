@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use text_embeddings_backend::{DType, OtlpProtocol, Pool};
 use text_embeddings_core::download::{download_artifacts, ST_CONFIG_NAMES};
 use text_embeddings_core::infer::Infer;
-use text_embeddings_core::queue::Queue;
+use text_embeddings_core::queue::{MediaQueue, Queue};
 use text_embeddings_core::tokenization::Tokenization;
 use text_embeddings_core::TextEmbeddingsError;
 use tokenizers::processors::sequence::Sequence;
@@ -351,10 +351,20 @@ pub async fn run(
         max_concurrent_requests,
     );
 
+    // The media queue takes no `padded_model`: a media batch's cost is the plain sum of its
+    // items' admitted counts, each of which is exact rather than an upper bound, so there is no
+    // padding to charge for.
+    let media_queue = MediaQueue::new(
+        max_batch_tokens,
+        max_batch_requests,
+        max_concurrent_requests,
+    );
+
     // Create infer task
     let infer = Infer::new(
         tokenization,
         queue,
+        media_queue,
         max_concurrent_requests,
         backend,
         multi_label,

@@ -1,10 +1,13 @@
-use crate::queue::{record_batch_dispatched, Entry, Metadata, NextBatch, Queue};
+use crate::queue::{
+    record_batch_dispatched, Entry, MediaEntry, MediaNextBatch, MediaQueue, Metadata, NextBatch,
+    Queue,
+};
 use crate::tokenization::{EncodingInput, RawEncoding, Tokenization};
 use crate::TextEmbeddingsError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use text_embeddings_backend::{
-    Backend, BackendError, Embedding, MediaBatch, MediaGeometry, MediaItem, ModelType,
+    Backend, BackendError, Embedding, MediaGeometry, MediaItem, ModelType,
 };
 use tokenizers::TruncationDirection;
 use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
@@ -15,8 +18,18 @@ use tracing::instrument;
 pub struct Infer {
     tokenization: Tokenization,
     queue: Queue,
+    /// Admission control for non-text payloads.
+    ///
+    /// A second queue rather than a second payload shape in the first one — see the `queue`
+    /// module docs. The two feed the *same* [`Backend`], whose single `BackendThread` serializes
+    /// text and media commands off one channel exactly as it did when media bypassed the queue
+    /// entirely, so nothing about serialization changed; what changed is that concurrent media
+    /// requests now reach the backend as one batch instead of one at a time.
+    media_queue: MediaQueue,
     /// Shared notify
     notify_batching_task: Arc<Notify>,
+    /// Shared notify for the media batching task
+    notify_media_batching_task: Arc<Notify>,
     /// Inference limit
     limit_concurrent_requests: Arc<Semaphore>,
     backend: Backend,
@@ -30,11 +43,13 @@ impl Infer {
     pub fn new(
         tokenization: Tokenization,
         queue: Queue,
+        media_queue: MediaQueue,
         max_concurrent_requests: usize,
         backend: Backend,
         multi_label: bool,
     ) -> Self {
         let notify_batching_task = Arc::new(Notify::new());
+        let notify_media_batching_task = Arc::new(Notify::new());
 
         // Bound channel to 1 to be able to prefetch one batch
         let (embed_sender, embed_receiver) = mpsc::channel(1);
@@ -49,13 +64,25 @@ impl Infer {
         // Create embed task to communicate with backend
         tokio::spawn(backend_task(backend.clone(), embed_receiver));
 
+        // The same pair again for media, with its own prefetch depth of one. Both pairs end at
+        // `Backend`'s single command channel, so the backend still runs one batch at a time.
+        let (media_sender, media_receiver) = mpsc::channel(1);
+        tokio::spawn(media_batching_task(
+            media_queue.clone(),
+            notify_media_batching_task.clone(),
+            media_sender,
+        ));
+        tokio::spawn(media_backend_task(backend.clone(), media_receiver));
+
         // Inference limit with a semaphore
         let semaphore = Arc::new(Semaphore::new(max_concurrent_requests));
 
         Self {
             tokenization,
             queue,
+            media_queue,
             notify_batching_task,
+            notify_media_batching_task,
             limit_concurrent_requests: semaphore,
             backend,
             multi_label,
@@ -503,23 +530,22 @@ impl Infer {
         self.backend.media_geometry
     }
 
-    /// Embed one non-text payload and return its pooled vector.
+    /// Embed non-text payloads and return their pooled vectors, in input order.
     ///
-    /// Deliberately *not* routed through [`Queue`]: the queue carries `Vec<u32>` token ids and
-    /// cannot represent `pixel_values` or `input_features`, so a media request goes straight to
-    /// the backend wrapper. Nothing about serialization is lost by that — `BackendThread` owns the
-    /// single blocking task and runs text and media commands off the same channel, so a media
-    /// request still cannot execute concurrently with a text batch — but media requests are
-    /// neither batched with each other nor charged against the queue's running token total. They
-    /// are charged against `--max-batch-tokens` on the request path instead, before any byte is
-    /// decoded, and are still bounded by `--max-concurrent-requests` through `permit`.
-    #[instrument(skip(self, item, _permit))]
+    /// Routed through [`MediaQueue`], so the items of this request are batched both with each
+    /// other and with whatever other clients are asking for concurrently, up to
+    /// `--max-batch-tokens` and `--max-batch-requests`. Each item is one sequence with its own
+    /// admitted token count; nothing here merges two payloads into one sequence.
+    ///
+    /// No tokenizer runs on this path, so `tokenization` stays structurally zero — but `queue` is
+    /// now a real measurement rather than a structural zero, because there is a queue to wait in.
+    #[instrument(skip(self, items, _permit))]
     pub async fn embed_media(
         &self,
-        item: MediaItem,
+        items: Vec<MediaItem>,
         normalize: bool,
         _permit: OwnedSemaphorePermit,
-    ) -> Result<PooledEmbeddingsInferResponse, TextEmbeddingsError> {
+    ) -> Result<Vec<PooledEmbeddingsInferResponse>, TextEmbeddingsError> {
         let start_time = Instant::now();
 
         if self.is_classifier() {
@@ -538,46 +564,75 @@ impl Infer {
                 message,
             )));
         }
-
-        metrics::counter!("te_embed_count").increment(1);
-
-        let batch = MediaBatch::from_items(vec![item]);
-        let prompt_tokens = batch.token_budget;
-
-        let (mut embeddings, inference) = self.backend.embed_media(batch).await.map_err(|err| {
-            metrics::counter!("te_request_failure", "err" => "inference").increment(1);
-            tracing::error!("{err}");
-            err
-        })?;
-
-        let Some(Embedding::Pooled(mut results)) = embeddings.remove(&0) else {
-            metrics::counter!("te_request_failure", "err" => "inference").increment(1);
-            let message = "The backend did not return a pooled media embedding".to_string();
+        if items.is_empty() {
+            metrics::counter!("te_request_failure", "err" => "validation").increment(1);
+            let message = "`embed_media` was given no items".to_string();
             tracing::error!("{message}");
-            return Err(BackendError::Inference(message).into());
-        };
+            return Err(TextEmbeddingsError::Backend(BackendError::Inference(
+                message,
+            )));
+        }
 
-        if normalize {
-            normalize_embedding(&mut results);
+        metrics::counter!("te_embed_count").increment(items.len() as u64);
+
+        // One queue entry per item, each with its own response channel: the items of one request
+        // are independent sequences and may well land in different batches.
+        let mut receivers = Vec::with_capacity(items.len());
+        for item in items {
+            let (response_tx, response_rx) = oneshot::channel();
+            let prompt_tokens = item.admitted_tokens;
+            self.media_queue.append(MediaEntry {
+                item,
+                metadata: Metadata {
+                    response_tx,
+                    tokenization: Duration::ZERO,
+                    queue_time: Instant::now(),
+                    prompt_tokens,
+                    pooling: true,
+                },
+            });
+            receivers.push(response_rx);
+        }
+
+        self.notify_media_batching_task.notify_one();
+
+        let mut responses = Vec::with_capacity(receivers.len());
+        for response_rx in receivers {
+            let response = response_rx
+                .await
+                .expect(
+                    "Infer media batching task dropped the sender without sending a response. This is a bug.",
+                )
+                .map_err(|err| {
+                    metrics::counter!("te_request_failure", "err" => "inference").increment(1);
+                    tracing::error!("{err}");
+                    err
+                })?;
+
+            let InferResult::PooledEmbedding(mut response) = response else {
+                metrics::counter!("te_request_failure", "err" => "inference").increment(1);
+                let message = "The backend did not return a pooled media embedding".to_string();
+                tracing::error!("{message}");
+                return Err(BackendError::Inference(message).into());
+            };
+
+            if normalize {
+                normalize_embedding(&mut response.results);
+            }
+
+            metrics::counter!("te_embed_success").increment(1);
+            metrics::histogram!("te_embed_queue_duration")
+                .record(response.metadata.queue.as_secs_f64());
+            metrics::histogram!("te_embed_inference_duration")
+                .record(response.metadata.inference.as_secs_f64());
+
+            responses.push(response);
         }
 
         let total_time = start_time.elapsed();
-
-        metrics::counter!("te_embed_success").increment(1);
         metrics::histogram!("te_embed_duration").record(total_time.as_secs_f64());
-        metrics::histogram!("te_embed_inference_duration").record(inference.as_secs_f64());
 
-        Ok(PooledEmbeddingsInferResponse {
-            results,
-            metadata: InferMetadata {
-                prompt_tokens,
-                // No tokenizer ran and no queue was entered: both are structurally zero here, not
-                // unmeasured.
-                tokenization: Duration::ZERO,
-                queue: Duration::ZERO,
-                inference,
-            },
-        })
+        Ok(responses)
     }
 
     #[instrument(skip(self))]
@@ -623,6 +678,87 @@ async fn batching_task(queue: Queue, notify: Arc<Notify>, embed_sender: mpsc::Se
                     .expect("embed receiver was dropped. This is a bug.");
             }
         }
+    }
+}
+
+/// The media twin of [`batching_task`], prefetch depth included.
+#[instrument(skip_all)]
+async fn media_batching_task(
+    queue: MediaQueue,
+    notify: Arc<Notify>,
+    embed_sender: mpsc::Sender<MediaNextBatch>,
+) {
+    loop {
+        notify.notified().await;
+
+        {
+            let mut permit = embed_sender
+                .reserve()
+                .await
+                .expect("media embed receiver was dropped. This is a bug.");
+
+            while let Some(next_batch) = queue.next_batch().await {
+                permit.send(next_batch);
+                permit = embed_sender
+                    .reserve()
+                    .await
+                    .expect("media embed receiver was dropped. This is a bug.");
+            }
+        }
+    }
+}
+
+/// The media twin of [`backend_task`].
+///
+/// Media is pooled-only — nothing on this path asks for per-placeholder-token vectors — so unlike
+/// the text path there is no `Embedding::All` arm and no classifier arm to dispatch on.
+#[instrument(skip_all)]
+async fn media_backend_task(backend: Backend, mut embed_receiver: mpsc::Receiver<MediaNextBatch>) {
+    while let Some(batch) = embed_receiver.recv().await {
+        record_batch_dispatched(batch.0.len());
+
+        let results = backend.embed_media(batch.1).await;
+
+        // Handle sending responses in a blocking task to avoid starving the backend
+        tokio::task::spawn_blocking(move || match results {
+            Ok((mut embeddings, inference_duration)) => {
+                batch.0.into_iter().enumerate().for_each(|(i, m)| {
+                    let metadata = InferMetadata {
+                        prompt_tokens: m.prompt_tokens,
+                        tokenization: m.tokenization,
+                        queue: m.queue_time.elapsed().saturating_sub(inference_duration),
+                        inference: inference_duration,
+                    };
+
+                    let result = match embeddings.remove(&i) {
+                        Some(Embedding::Pooled(e)) => {
+                            Ok(InferResult::PooledEmbedding(PooledEmbeddingsInferResponse {
+                                results: e,
+                                metadata,
+                            }))
+                        }
+                        // A media batch is pooled-only by construction, so either of these is a
+                        // backend bug. Reported to the client rather than panicked on inside a
+                        // detached task, where a panic would hang every other item in the batch.
+                        Some(Embedding::All(_)) => Err(BackendError::Inference(format!(
+                            "the backend returned token embeddings for media item {i}, which asks \
+                             for a pooled vector. This is a backend bug."
+                        ))),
+                        None => Err(BackendError::Inference(format!(
+                            "the backend returned no embedding for media item {i}. This is a \
+                             backend bug."
+                        ))),
+                    };
+
+                    let _ = m.response_tx.send(result);
+                })
+            }
+            Err(err) => {
+                batch.0.into_iter().for_each(|m| {
+                    let _ = m.response_tx.send(Err(err.clone()));
+                });
+            }
+        });
     }
 }
 

@@ -104,12 +104,18 @@ pub const DEFAULT_MAX_MEDIA_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 /// Media items allowed in one request.
 ///
-/// One, for now. `pixel_values` is indexed by image while `input_ids` is indexed by sequence: the
-/// two axes agree only while there is exactly one media item per sequence. Several images in
-/// *one* sequence, or several sequences each with their own image, both need a splice policy this
-/// seam does not yet define, so a multi-item request is refused with
-/// [`MediaBudgetError::TooManyItems`] instead of being silently mis-spliced.
-pub const MAX_MEDIA_ITEMS_PER_REQUEST: usize = 1;
+/// `pixel_values` is indexed by image while `input_ids` is indexed by sequence, and the two axes
+/// agree only while there is exactly one media item *per sequence*. That is still the rule: this
+/// limit admits several items per request by giving each one its **own sequence**, never several
+/// images spliced into one. Each item is budgeted, queued and padded independently, so the two
+/// axes stay in step at any batch size.
+///
+/// The number itself is a client-facing convenience rather than a correctness bound — the batch a
+/// backend actually sees is assembled by [`crate::MediaBatch`] from whatever the queue admitted,
+/// across requests as well as within one — so it is capped only so that one request cannot
+/// monopolise a batch. A request whose items do not all fit under `--max-batch-tokens` is refused
+/// by [`media_token_budget`] regardless of this limit.
+pub const MAX_MEDIA_ITEMS_PER_REQUEST: usize = 8;
 
 /// Mel frames produced for `n_samples` input samples.
 ///
@@ -540,9 +546,9 @@ pub enum MediaBudgetError {
     #[error("`inputs` cannot be empty")]
     Empty,
     #[error(
-        "this build accepts at most {limit} media item(s) per request, got {got}: `pixel_values` \
-         is indexed by image while `input_ids` is indexed by sequence, and the two only agree \
-         while there is one media item per sequence"
+        "this build accepts at most {limit} media item(s) per request, got {got}. Each item is \
+         embedded as its own sequence, so split the request or send the items concurrently — they \
+         are batched together either way."
     )]
     TooManyItems { got: usize, limit: usize },
     #[error(
@@ -1058,20 +1064,86 @@ mod tests {
         );
     }
 
+    /// Several items in one request are admitted, and charged the **sum** of their exact counts —
+    /// never a padded figure, because every count is exact rather than a bound.
     #[test]
-    fn two_items_are_refused_until_the_splice_policy_exists() {
+    fn several_items_are_charged_the_sum_of_their_exact_counts() {
+        for n in 1..=MAX_MEDIA_ITEMS_PER_REQUEST {
+            let declarations = vec![MediaDeclaration::image(4_096); n];
+            assert_eq!(
+                media_token_budget(&declarations, &OMNI, 4_096, MAX_BYTES),
+                Ok(n * measured::OMNI_IMAGE_IDS),
+                "{n} items"
+            );
+        }
+    }
+
+    /// One request still cannot monopolise a batch.
+    #[test]
+    fn more_items_than_the_limit_are_refused() {
+        let got = MAX_MEDIA_ITEMS_PER_REQUEST + 1;
         assert_eq!(
             media_token_budget(
-                &[
-                    MediaDeclaration::image(4_096),
-                    MediaDeclaration::image(4_096)
-                ],
+                &vec![MediaDeclaration::image(4_096); got],
                 &OMNI,
-                MAX_BATCH_TOKENS,
+                1 << 20,
                 MAX_BYTES
             ),
-            Err(MediaBudgetError::TooManyItems { got: 2, limit: 1 })
+            Err(MediaBudgetError::TooManyItems {
+                got,
+                limit: MAX_MEDIA_ITEMS_PER_REQUEST
+            })
         );
+    }
+
+    /// A multi-item request is refused when its *sum* does not fit, so admitting several items
+    /// cannot smuggle a batch past a budget one request would have been refused for.
+    #[test]
+    fn a_multi_item_request_is_refused_on_its_summed_cost() {
+        let declarations = vec![MediaDeclaration::image(4_096); 4];
+        let needed = 4 * measured::OMNI_IMAGE_IDS;
+        assert_eq!(
+            media_token_budget(&declarations, &OMNI, needed, MAX_BYTES),
+            Ok(needed)
+        );
+        assert_eq!(
+            media_token_budget(&declarations, &OMNI, needed - 1, MAX_BYTES),
+            Err(MediaBudgetError::OverBudget {
+                needed,
+                max_batch_tokens: needed - 1,
+            })
+        );
+    }
+
+    /// `MediaBatch` lays several items out as consecutive sequences, exactly the way the text
+    /// `Batch` lays out token runs.
+    #[test]
+    fn a_multi_item_batch_carries_consecutive_sequences() {
+        let items: Vec<_> = [2_000u64, 1_000, 3_000]
+            .iter()
+            .map(|&ms| {
+                MediaItem::new(
+                    MediaDeclaration::audio(ms, 1_024),
+                    &OMNI,
+                    "audio/wav".to_string(),
+                    vec![0u8; 8],
+                )
+                .expect("budgetable")
+            })
+            .collect();
+        let admitted: Vec<usize> = items.iter().map(|i| i.admitted_tokens).collect();
+        let batch = MediaBatch::from_items(items);
+
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.pooled_indices, vec![0, 1, 2]);
+        assert_eq!(batch.token_budget, admitted.iter().sum::<usize>());
+        let mut running = 0u32;
+        let mut expected = vec![0u32];
+        for tokens in &admitted {
+            running += *tokens as u32;
+            expected.push(running);
+        }
+        assert_eq!(batch.cumulative_seq_lengths, expected);
     }
 
     /// The size gate fires on the declaration, before the token count is even reached — so an
