@@ -1,0 +1,40 @@
+test media::tests::omnideberta_tokens_resolve_from_a_model_directory ... ok
+test media::tests::the_wrapper_length_matches_the_geometry_at_any_run_length ... ok
+test tests::a_specialized_graph_is_preferred_when_present_and_can_be_opted_out_of ... ok
+test media::audio::tests::silence_floors_at_ln_of_the_additive_epsilon ... ok
+test tests::an_encoder_that_does_not_compose_is_refused ... ok
+test media::tests::an_overstated_audio_duration_is_served ... ok
+test tests::empty_features_are_zero_rows_at_the_declared_width ... ok
+test tests::nested_and_flat_token_ids_both_resolve ... ok
+test media::audio::tests::two_seconds_gives_the_fixture_geometry ... ok
+test tests::pooled_output_can_have_singleton_dimensions ... ok
+test media::image::tests::a_tiny_png_preprocesses_to_one_nchw_plane ... ok
+test tests::a_text_only_backend_publishes_no_geometry ... ok
+test tests::sentence_only_output_cannot_serve_raw_embeddings ... ok
+test tests::sentence_and_token_outputs_serve_the_requested_rows ... ok
+test tests::past_key_values_use_the_attention_head_size ... ok
+test tests::config_names_are_resolved_for_past_key_values ... ok
+test tests::token_only_output_can_pool_mixed_batches ... ok
+test media::tests::the_same_clip_is_54_ids_under_the_gemma_layout ... ok
+test media::resize::tests::a_constant_image_survives_both_passes ... ok
+test media::tests::an_understated_audio_duration_is_refused ... ok
+test media::tests::the_omnideberta_image_path_ignores_the_declaration ... ok
+test media::gemma2_image::tests::a_synthetic_image_produces_the_budgeted_shape ... ok
+test media::tests::an_overstated_image_size_is_served ... ok
+test media::tests::an_understated_image_size_is_refused ... ok
+
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+
+     Running tests/gemma2_fixture_parity.rs (target/debug/deps/gemma2_fixture_parity-5677606e0755f1b9)
+
+running 1 test
+test pixel_values_and_position_ids_are_bit_identical ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests text_embeddings_backend_ort
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

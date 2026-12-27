@@ -1,0 +1,32 @@
+
+### fp32  (batch 1, median of 12 after 4 warmups; ms / peak MiB)
+variant                     L64             L256             L512            L1024            L2048            L4096            L8192
+eager                3.5/   412       4.2/   425       6.0/   455      14.2/   578      42.7/  1072     142.7/  3022                 
+sdpa                 3.3/   412       4.2/   425       5.8/   455      11.2/   533      30.6/   788      94.4/  1682     320.1/  5005
+flex                 5.1/   412       6.1/   425       9.1/   455      18.0/   533      53.6/   788     173.5/  1682                 
+flashdeberta         3.7/   412       4.0/   422       5.3/   441       9.4/   471      18.5/   537      44.3/   670     121.8/   934
+--- fixtures: 
+eager          text(L23)   3.88ms cos=1.000000  image(L261)   5.14ms cos=1.000000  audio(L55)   3.97ms cos=1.000000
+sdpa           text(L23)   3.70ms cos=1.000000  image(L261)   5.15ms cos=1.000000  audio(L55)   3.93ms cos=1.000000
+flex           text(L23)   4.95ms cos=1.000000  image(L261)   7.20ms cos=1.000000  audio(L55)   5.58ms cos=1.000000
+flashdeberta   text(L23)   4.00ms cos=1.000000  image(L261)   4.81ms cos=1.000000  audio(L55)   4.34ms cos=1.000000
+
+### bf16  (batch 1, median of 12 after 4 warmups; ms / peak MiB)
+variant                     L64             L256             L512            L1024            L2048            L4096            L8192
+sdpa                 3.1/   218       3.2/   223       3.2/   238       4.7/   285      15.1/   436      50.8/   978                 
+flex                 5.2/   218       5.3/   223       5.3/   238       7.2/   285      19.0/   436      59.2/   978                 
+flashdeberta         3.7/   218       3.7/   220       3.6/   228       4.0/   245       9.0/   279      22.1/   345                 
+--- fixtures: 
+sdpa           text(L23)   3.59ms cos=0.997471  image(L261)   3.89ms cos=0.999556  audio(L55)   3.73ms cos=0.999677
+flex           text(L23)   5.11ms cos=0.997525  image(L261)   6.03ms cos=0.999569  audio(L55)   5.69ms cos=0.999691
+flashdeberta   text(L23)   3.83ms cos=0.997470  image(L261)   4.32ms cos=0.999554  audio(L55)   4.11ms cos=0.999678
+
+### fp16  (batch 1, median of 12 after 4 warmups; ms / peak MiB)
+variant                     L64             L256             L512            L1024            L2048            L4096            L8192
+sdpa                 3.2/   218       3.2/   223       3.2/   238       4.5/   285      14.8/   436      50.2/   978                 
+flex                 5.1/   218       5.3/   223       5.3/   238       6.9/   285      18.7/   436      58.7/   978                 
+flashdeberta         3.7/   218       3.7/   220       3.7/   228       3.9/   245       8.7/   279      21.5/   345                 
+--- fixtures: 
+sdpa           text(L23)   3.56ms cos=0.999900  image(L261)   3.92ms cos=0.999993  audio(L55)   3.78ms cos=0.999995
+flex           text(L23)   5.28ms cos=0.999900  image(L261)   5.97ms cos=0.999993  audio(L55)   5.67ms cos=0.999995
+flashdeberta   text(L23)   3.97ms cos=0.999901  image(L261)   4.30ms cos=0.999993  audio(L55)   4.26ms cos=0.999994

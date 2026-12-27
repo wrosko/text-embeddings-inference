@@ -1,0 +1,1 @@
+/tmp/claude-1000/-home-klistertips-projects/5d3a4c80-469d-4cc7-a656-f5ef19588bba/scratchpad/ortgpu-venv/lib/python3.12/site-packages/nvidia/cu13/lib:/tmp/claude-1000/-home-klistertips-projects/5d3a4c80-469d-4cc7-a656-f5ef19588bba/scratchpad/ortgpu-venv/lib/python3.12/site-packages/nvidia/cudnn/lib:
